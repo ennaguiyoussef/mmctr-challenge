@@ -1,15 +1,17 @@
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 import numpy as np
 import torch.nn as nn
 
 from src.models.din import DINModel
+from src.models.transformer_din_dcn import TransformerDINDCN
 
 
 def build_model(
     model_cfg: Dict[str, Any],
     pretrained_item_emb: np.ndarray,
     metadata: Dict[str, Any],
+    item_tags_table: Optional[np.ndarray] = None,
 ) -> nn.Module:
     """Instantiate a single Task 2 CTR neural network from config."""
     name = model_cfg.get("name", "din").lower()
@@ -29,4 +31,32 @@ def build_model(
             side_emb_dim=model_cfg.get("side_emb_dim", 16),
         )
 
-    raise ValueError(f"Unsupported model name: '{name}'. Available in Phase 1: ['din'].")
+    if name == "transformer_din_dcn":
+        return TransformerDINDCN(
+            pretrained_item_emb=pretrained_item_emb,
+            item_tags_table=item_tags_table,
+            num_tags=metadata.get("num_tags", 0),
+            freeze_item_emb=model_cfg.get("freeze_item_emb", True),
+            proj_dim=model_cfg.get("proj_dim", 128),
+            id_emb_dim=model_cfg.get("id_emb_dim", 64),
+            tag_emb_dim=model_cfg.get("tag_emb_dim", 32),
+            d_model=model_cfg.get("d_model", 128),
+            max_seq_len=metadata.get("max_seq_len", 64),
+            transformer_layers=model_cfg.get("transformer_layers", 2),
+            transformer_heads=model_cfg.get("transformer_heads", 4),
+            transformer_ffn_dim=model_cfg.get("transformer_ffn_dim", 256),
+            dcn_cross_layers=model_cfg.get("dcn_cross_layers", 3),
+            dcn_rank=model_cfg.get("dcn_rank", 64),
+            mlp_hidden_dims=model_cfg.get("mlp_hidden_dims", [512, 256, 128]),
+            dropout=model_cfg.get("dropout", 0.2),
+            id_dropout=model_cfg.get("id_dropout", 0.15),
+            likes_cardinality=metadata.get("likes_cardinality", 0),
+            views_cardinality=metadata.get("views_cardinality", 0),
+            side_emb_dim=model_cfg.get("side_emb_dim", 16),
+            has_time_buckets=metadata.get("has_time_buckets", True),
+            num_time_buckets=metadata.get("num_time_buckets", 33),
+        )
+
+    raise ValueError(
+        f"Unsupported model name: '{name}'. Available: ['din', 'transformer_din_dcn']."
+    )

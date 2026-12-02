@@ -73,12 +73,15 @@ def main() -> None:
     data_cfg = cfg["data"]
     cols_cfg = data_cfg["columns"]
     emb_path = Path(args.emb_path) if args.emb_path else data_dir / data_cfg["item_emb_file"]
+    item_info_path = data_dir / data_cfg.get("item_info_file", "item_info.parquet")
 
     print(f"Loading item embeddings from: {emb_path}")
     emb_store = load_item_embeddings(
         emb_path=emb_path,
         item_id_col=cols_cfg["emb_item_id"],
         emb_col=cols_cfg["emb_vector"],
+        item_info_path=item_info_path,
+        tags_col=cols_cfg.get("item_tags", "item_tags"),
     )
 
     print("Loading test_unlabeled split...")
@@ -88,6 +91,7 @@ def main() -> None:
         columns_cfg=cols_cfg,
         max_seq_len=int(data_cfg.get("max_seq_len", 64)),
         use_side_features=bool(data_cfg.get("use_side_features", True)),
+        use_time_features=bool(data_cfg.get("use_time_features", True)),
         is_test=True,
     )
     print(f"Test samples: {len(test_split.target_item):,}")
@@ -96,7 +100,12 @@ def main() -> None:
     ckpt_peek = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
     metadata = ckpt_peek.get("metadata") or {}
 
-    model = build_model(cfg["model"], emb_store.embeddings, metadata).to(device)
+    model = build_model(
+        cfg["model"],
+        emb_store.embeddings,
+        metadata,
+        item_tags_table=emb_store.item_tags,
+    ).to(device)
     ckpt = load_checkpoint(args.checkpoint, model=model, map_location=device)
     print(
         f"Loaded checkpoint {args.checkpoint} "

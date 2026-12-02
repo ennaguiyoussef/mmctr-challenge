@@ -123,6 +123,7 @@ def main() -> None:
     data_cfg = cfg["data"]
     cols_cfg = data_cfg["columns"]
     emb_path = Path(args.emb_path) if args.emb_path else data_dir / data_cfg["item_emb_file"]
+    item_info_path = data_dir / data_cfg.get("item_info_file", "item_info.parquet")
 
     print(f"Device: {device} | AMP: {use_amp}")
     print(f"Loading item embeddings from: {emb_path}")
@@ -130,11 +131,17 @@ def main() -> None:
         emb_path=emb_path,
         item_id_col=cols_cfg["emb_item_id"],
         emb_col=cols_cfg["emb_vector"],
+        item_info_path=item_info_path,
+        tags_col=cols_cfg.get("item_tags", "item_tags"),
     )
-    print(f"Loaded {emb_store.num_items:,} item embeddings (dim={emb_store.emb_dim})")
+    print(
+        f"Loaded {emb_store.num_items:,} item embeddings (dim={emb_store.emb_dim}) | "
+        f"tags vocab={emb_store.num_tags:,}"
+    )
 
     max_seq_len = int(data_cfg.get("max_seq_len", 64))
     use_side = bool(data_cfg.get("use_side_features", True))
+    use_time = bool(data_cfg.get("use_time_features", True))
 
     print("Loading train and valid splits...")
     train_split = load_split_arrays(
@@ -143,6 +150,7 @@ def main() -> None:
         columns_cfg=cols_cfg,
         max_seq_len=max_seq_len,
         use_side_features=use_side,
+        use_time_features=use_time,
         is_test=False,
     )
     valid_split = load_split_arrays(
@@ -151,6 +159,7 @@ def main() -> None:
         columns_cfg=cols_cfg,
         max_seq_len=max_seq_len,
         use_side_features=use_side,
+        use_time_features=use_time,
         is_test=False,
     )
     print(f"Train samples: {len(train_split.target_item):,} | Valid samples: {len(valid_split.target_item):,}")
@@ -158,29 +167,49 @@ def main() -> None:
     metadata = infer_side_feature_cardinalities(train_split, valid_split)
     metadata["emb_dim"] = emb_store.emb_dim
     metadata["num_items"] = emb_store.num_items
+    metadata["num_tags"] = emb_store.num_tags
+    metadata["max_seq_len"] = max_seq_len
 
     train_cfg = cfg["training"]
     train_loader = build_dataloader(
         train_split,
         batch_size=int(train_cfg["batch_size"]),
         shuffle=True,
-        num_workers=int(train_cfg.get("num_workers", 2)),
+        num_workers=int(train_cfg.get("num_workers", 0)),
     )
     valid_loader = build_dataloader(
         valid_split,
-        batch_size=int(train_cfg.get("eval_batch_size", 4096)),
+        batch_size=int(train_cfg.get("eval_batch_size", 8192)),
         shuffle=False,
-        num_workers=int(train_cfg.get("num_workers", 2)),
+        num_workers=int(train_cfg.get("num_workers", 0)),
     )
 
-    model = build_model(cfg["model"], emb_store.embeddings, metadata).to(device)
+    model = build_model(
+        cfg["model"],
+        emb_store.embeddings,
+        metadata,
+        item_tags_table=emb_store.item_tags,
+    ).to(device)
     trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(f"Model: {cfg['model']['name']} | Trainable params: {trainable_params:,}")
 
+    # Apply weight decay only to >=2D parameters (weights & embeddings), not biases/LayerNorm
+    decay_params = []
+    no_decay_params = []
+    for name, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        if p.ndim < 2 or "norm" in name.lower() or "bias" in name.lower():
+            no_decay_params.append(p)
+        else:
+            decay_params.append(p)
+
     optimizer = torch.optim.AdamW(
-        [p for p in model.parameters() if p.requires_grad],
+        [
+            {"params": decay_params, "weight_decay": float(train_cfg.get("weight_decay", 1e-4))},
+            {"params": no_decay_params, "weight_decay": 0.0},
+        ],
         lr=float(train_cfg["lr"]),
-        weight_decay=float(train_cfg.get("weight_decay", 1e-5)),
     )
     epochs = int(train_cfg["epochs"])
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
