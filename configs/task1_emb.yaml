@@ -1,0 +1,27 @@
+# Phase 4 Config Template: Disjoint Task 1 Multimodal 128-d Embedding Alignment
+# Trained strictly separately from Task 2 using item_seq.parquet + item multimodal features.
+
+experiment_name: "task1_emb_alignment"
+seed: 42
+
+data:
+  item_seq_file: "item_seq.parquet"
+  item_info_file: "item_info.parquet"
+  item_emb_file: "item_emb.parquet"
+  max_seq_len: 64
+
+model:
+  name: "contrastive_next_item"
+  input_emb_dim: 128
+  output_emb_dim: 128
+  hidden_dim: 256
+  temperature: 0.07
+  dropout: 0.1
+
+training:
+  batch_size: 1024
+  num_workers: 2
+  epochs: 10
+  lr: 5.0e-4
+  weight_decay: 1.0e-4
+  use_amp: true

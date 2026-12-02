@@ -1,0 +1,47 @@
+experiment_name: "din_baseline"
+seed: 42
+
+data:
+  train_file: "train.parquet"
+  valid_file: "valid.parquet"
+  test_file: "test_unlabeled.parquet"
+  item_info_file: "item_info.parquet"
+  item_emb_file: "item_emb.parquet"
+  # Verify exact column names with scripts/eda.py and adjust if needed
+  columns:
+    id: "ID"
+    user_id: "user_id"
+    item_id: "item_id"
+    item_seq: "item_seq"
+    label: "label"
+    likes_level: "likes_level"
+    views_level: "views_level"
+    emb_item_id: "item_id"
+    emb_vector: "item_emb_d128"
+  max_seq_len: 64
+  use_side_features: true
+
+model:
+  name: "din"
+  emb_dim: 128
+  freeze_item_emb: true
+  use_emb_proj: true
+  proj_dim: 128
+  side_emb_dim: 16
+  attention_hidden_dims: [80, 40]
+  mlp_hidden_dims: [256, 128, 64]
+  dropout: 0.2
+  use_batch_norm: true
+
+training:
+  batch_size: 2048
+  eval_batch_size: 4096
+  num_workers: 2
+  epochs: 15
+  lr: 1.0e-3
+  weight_decay: 1.0e-5
+  grad_clip_norm: 5.0
+  use_amp: true
+  early_stopping_patience: 3
+  scheduler: "cosine"
+  min_lr: 1.0e-5

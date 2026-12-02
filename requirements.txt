@@ -1,0 +1,8 @@
+# Core ML & Data Stack (Colab-friendly: keeps Colab's preinstalled CUDA PyTorch)
+torch>=2.1.0
+polars>=1.0.0
+pyarrow>=15.0.0
+numpy>=1.26.0
+scikit-learn>=1.4.0
+pyyaml>=6.0.1
+tqdm>=4.66.0

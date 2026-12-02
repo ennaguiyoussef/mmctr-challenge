@@ -1,0 +1,38 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+.venv/
+venv/
+env/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Data & Competition Artifacts (stored on Google Drive)
+/data/
+/outputs/
+/checkpoints/
+/logs/
+/submissions/
+*.parquet
+*.csv
+*.zip
+*.pt
+*.pth
+*.ckpt
+*.npy
+*.npz
+*.h5
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.log

@@ -1,0 +1,49 @@
+# Phase 3 Config Template: Dual-Space Sequence Modeling (Transformer + DIN) + DCN-v2
+# Will be finalized after Phase 2 EDA & DIN baseline verification.
+
+experiment_name: "task2_transformer_dcn"
+seed: 42
+
+data:
+  train_file: "train.parquet"
+  valid_file: "valid.parquet"
+  test_file: "test_unlabeled.parquet"
+  item_info_file: "item_info.parquet"
+  item_emb_file: "item_emb.parquet"
+  columns:
+    id: "ID"
+    user_id: "user_id"
+    item_id: "item_id"
+    item_seq: "item_seq"
+    label: "label"
+    likes_level: "likes_level"
+    views_level: "views_level"
+    emb_item_id: "item_id"
+    emb_vector: "item_emb_d128"
+  max_seq_len: 64
+  use_side_features: true
+
+model:
+  name: "transformer_din_dcn"
+  emb_dim: 128
+  freeze_item_emb: true
+  proj_dim: 128
+  transformer_layers: 2
+  transformer_heads: 4
+  transformer_ffn_dim: 256
+  dcn_cross_layers: 3
+  mlp_hidden_dims: [512, 256, 128]
+  dropout: 0.2
+
+training:
+  batch_size: 2048
+  eval_batch_size: 4096
+  num_workers: 2
+  epochs: 20
+  lr: 1.0e-3
+  weight_decay: 1.0e-4
+  grad_clip_norm: 5.0
+  use_amp: true
+  early_stopping_patience: 3
+  scheduler: "cosine"
+  min_lr: 1.0e-5
