@@ -10,7 +10,7 @@ import polars as pl
 class ItemEmbeddingStore:
     """Contiguous item embedding table where index 0 is reserved for PAD/OOV."""
 
-    sorted_item_ids: np.ndarray  # shape: (N,), int64, sorted ascending
+    sorted_item_ids: np.ndarray  # shape: (N,), int64, sorted ascending (excludes 0)
     embeddings: np.ndarray  # shape: (N + 1, D), float32; row 0 is zeros
 
     @property
@@ -40,8 +40,7 @@ class SplitArrays:
     """Compact numpy arrays for a train/valid/test split (Colab RAM-friendly)."""
 
     target_item: np.ndarray  # (M,), int32
-    item_seq: np.ndarray  # (M, max_seq_len), int32
-    seq_mask: np.ndarray  # (M, max_seq_len), bool
+    item_seq: np.ndarray  # (M, max_seq_len), int32 (0 = PAD)
     likes_level: Optional[np.ndarray] = None  # (M,), int32
     views_level: Optional[np.ndarray] = None  # (M,), int32
     labels: Optional[np.ndarray] = None  # (M,), float32
@@ -63,10 +62,14 @@ def load_item_embeddings(
             f"Found: {df.columns}"
         )
 
-    df = df.select([item_id_col, emb_col]).sort(item_id_col)
+    # Exclude item_id == 0 so index 0 is strictly reserved for PAD/OOV
+    df = (
+        df.select([item_id_col, emb_col])
+        .filter(pl.col(item_id_col) != 0)
+        .sort(item_id_col)
+    )
     sorted_item_ids = df[item_id_col].to_numpy().astype(np.int64, copy=False)
 
-    # Convert Polars List/Array column to 2D float32 numpy array
     emb_series = df[emb_col]
     if isinstance(emb_series.dtype, pl.Array):
         raw_embs = emb_series.to_numpy().astype(np.float32, copy=False)
@@ -81,34 +84,56 @@ def load_item_embeddings(
     return ItemEmbeddingStore(sorted_item_ids=sorted_item_ids, embeddings=embeddings)
 
 
-def _extract_sequence_matrix(
+def _extract_and_map_sequences(
     series: pl.Series,
+    emb_store: ItemEmbeddingStore,
     max_seq_len: int,
+    chunk_size: int = 500_000,
 ) -> np.ndarray:
-    """Convert a Polars List or Array sequence column into (M, max_seq_len) int64 array.
+    """Vectorized chunked conversion of Polars List/Array sequences to mapped int32 matrix.
 
-    Keeps the most recent `max_seq_len` items and left-pads or right-pads with 0.
-    Here we right-pad with 0s (or preserve existing 0 padding) for clean masking.
+    Keeps the most recent `max_seq_len` items, right-pads with 0, and maps IDs per chunk
+    to keep peak Colab RAM low even for 6M+ rows.
     """
+    n_rows = len(series)
+    out = np.zeros((n_rows, max_seq_len), dtype=np.int32)
+
     if isinstance(series.dtype, pl.Array):
-        arr = series.to_numpy()
-        if arr.ndim == 2:
+        for start in range(0, n_rows, chunk_size):
+            end = min(start + chunk_size, n_rows)
+            arr = series.slice(start, end - start).to_numpy()
             seq_len = arr.shape[1]
             if seq_len > max_seq_len:
-                return arr[:, -max_seq_len:].astype(np.int64, copy=False)
-            if seq_len < max_seq_len:
-                pad = np.zeros((arr.shape[0], max_seq_len - seq_len), dtype=np.int64)
-                return np.hstack([arr.astype(np.int64, copy=False), pad])
-            return arr.astype(np.int64, copy=False)
+                arr = arr[:, -max_seq_len:]
+                out[start:end, :] = emb_store.map_ids(arr)
+            elif seq_len < max_seq_len:
+                out[start:end, :seq_len] = emb_store.map_ids(arr)
+            else:
+                out[start:end, :] = emb_store.map_ids(arr)
+        return out
 
-    # Variable-length Polars List fallback
-    n_rows = len(series)
-    out = np.zeros((n_rows, max_seq_len), dtype=np.int64)
-    for i, seq in enumerate(series.to_list()):
-        if not seq:
-            continue
-        trimmed = seq[-max_seq_len:]
-        out[i, : len(trimmed)] = trimmed
+    # Polars List(Int64): vectorized Rust padding/truncation per chunk (no Python row loop)
+    pad_lit = pl.lit([0] * max_seq_len, dtype=pl.List(pl.Int64))
+    for start in range(0, n_rows, chunk_size):
+        end = min(start + chunk_size, n_rows)
+        chunk = series.slice(start, end - start)
+        arr = (
+            pl.DataFrame({"s": chunk})
+            .select(
+                pl.concat_list(
+                    [
+                        pl.col("s").cast(pl.List(pl.Int64)).fill_null([]).list.tail(max_seq_len),
+                        pad_lit,
+                    ]
+                )
+                .list.head(max_seq_len)
+                .list.to_array(max_seq_len)
+            )
+            .to_series()
+            .to_numpy()
+        )
+        out[start:end, :] = emb_store.map_ids(arr)
+
     return out
 
 
@@ -156,9 +181,11 @@ def load_split_arrays(
     raw_target = df[item_col].to_numpy().astype(np.int64, copy=False)
     target_item = emb_store.map_ids(raw_target)
 
-    raw_seq = _extract_sequence_matrix(df[seq_col], max_seq_len=max_seq_len)
-    item_seq = emb_store.map_ids(raw_seq)
-    seq_mask = item_seq > 0
+    item_seq = _extract_and_map_sequences(
+        df[seq_col],
+        emb_store=emb_store,
+        max_seq_len=max_seq_len,
+    )
 
     likes_level = None
     views_level = None
@@ -182,7 +209,6 @@ def load_split_arrays(
     return SplitArrays(
         target_item=target_item,
         item_seq=item_seq,
-        seq_mask=seq_mask,
         likes_level=likes_level,
         views_level=views_level,
         labels=labels,
@@ -200,7 +226,7 @@ def infer_side_feature_cardinalities(
         max_likes = int(train_split.likes_level.max())
         if valid_split is not None and valid_split.likes_level is not None:
             max_likes = max(max_likes, int(valid_split.likes_level.max()))
-        meta["likes_cardinality"] = max_likes + 2  # +1 for 0-indexing, +1 safety margin
+        meta["likes_cardinality"] = max_likes + 2
     if train_split.views_level is not None:
         max_views = int(train_split.views_level.max())
         if valid_split is not None and valid_split.views_level is not None:

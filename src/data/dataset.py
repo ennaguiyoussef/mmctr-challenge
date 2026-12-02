@@ -12,7 +12,6 @@ class MMCTRDataset(Dataset):
     def __init__(self, split: SplitArrays) -> None:
         self.target_item = split.target_item
         self.item_seq = split.item_seq
-        self.seq_mask = split.seq_mask
         self.likes_level = split.likes_level
         self.views_level = split.views_level
         self.labels = split.labels
@@ -22,10 +21,11 @@ class MMCTRDataset(Dataset):
         return self.length
 
     def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
+        seq = torch.from_numpy(self.item_seq[idx]).long()
         sample: Dict[str, torch.Tensor] = {
             "target_item": torch.tensor(self.target_item[idx], dtype=torch.long),
-            "item_seq": torch.from_numpy(self.item_seq[idx]).long(),
-            "seq_mask": torch.from_numpy(self.seq_mask[idx]).bool(),
+            "item_seq": seq,
+            "seq_mask": seq > 0,
         }
         if self.likes_level is not None:
             sample["likes_level"] = torch.tensor(self.likes_level[idx], dtype=torch.long)
