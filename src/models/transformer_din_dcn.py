@@ -8,6 +8,30 @@ import torch.nn.functional as F
 from src.models.din import TargetAttention
 
 
+class ScaledDotTargetAttention(nn.Module):
+    """Fast scaled dot-product target attention (10-20x faster than MLP attention on GPU)."""
+
+    def __init__(self, embed_dim: int, dropout: float = 0.0) -> None:
+        super().__init__()
+        self.q_proj = nn.Linear(embed_dim, embed_dim, bias=False)
+        self.k_proj = nn.Linear(embed_dim, embed_dim, bias=False)
+        self.scale = embed_dim ** -0.5
+        self.dropout = nn.Dropout(dropout)
+
+    def forward(
+        self,
+        query: torch.Tensor,
+        keys: torch.Tensor,
+        mask: torch.Tensor,
+    ) -> torch.Tensor:
+        q = self.q_proj(query).unsqueeze(1)  # (B, 1, D)
+        k = self.k_proj(keys)  # (B, L, D)
+        scores = torch.bmm(q, k.transpose(1, 2)).squeeze(1) * self.scale  # (B, L)
+        scores = scores.masked_fill(~mask, -1e4)
+        weights = self.dropout(torch.softmax(scores, dim=-1)) * mask.float()
+        return torch.bmm(weights.unsqueeze(1), keys).squeeze(1)
+
+
 class LowRankCrossNetworkV2(nn.Module):
     """DCN-v2 low-rank mixture-free cross network with LayerNorm for AMP stability."""
 
@@ -147,13 +171,17 @@ class TransformerDINDCN(nn.Module):
             batch_first=True,
             norm_first=True,
         )
-        self.transformer = nn.TransformerEncoder(enc_layer, num_layers=transformer_layers)
+        self.transformer = nn.TransformerEncoder(
+            enc_layer,
+            num_layers=transformer_layers,
+            enable_nested_tensor=False,
+        )
         self.trans_norm = nn.LayerNorm(d_model)
 
-        # 5. Multi-Space Target Attention (Transformer + Multimodal + Collaborative ID)
-        self.att_trans = TargetAttention(embed_dim=d_model, hidden_dims=[80, 40], dropout=dropout * 0.5)
-        self.att_mm = TargetAttention(embed_dim=proj_dim, hidden_dims=[80, 40], dropout=dropout * 0.5)
-        self.att_id = TargetAttention(embed_dim=id_emb_dim, hidden_dims=[64, 32], dropout=dropout * 0.5)
+        # 5. Multi-Space Target Attention (DIN on Transformer + fast dot-product on MM & ID)
+        self.att_trans = TargetAttention(embed_dim=d_model, hidden_dims=[64, 32], dropout=dropout * 0.5)
+        self.att_mm = ScaledDotTargetAttention(embed_dim=proj_dim, dropout=dropout * 0.5)
+        self.att_id = ScaledDotTargetAttention(embed_dim=id_emb_dim, dropout=dropout * 0.5)
 
         # 6. Side Features (likes_level, views_level)
         side_total_dim = 0

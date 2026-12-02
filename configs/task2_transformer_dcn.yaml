@@ -21,7 +21,7 @@ data:
     emb_item_id: "item_id"
     emb_vector: "item_emb_d128"
     item_tags: "item_tags"
-  max_seq_len: 64
+  max_seq_len: 48
   use_side_features: true
   use_time_features: true
 
@@ -31,10 +31,10 @@ model:
   freeze_item_emb: true
   proj_dim: 128
   id_emb_dim: 64
-  tag_emb_dim: 32
+  tag_emb_dim: 16
   d_model: 128
   side_emb_dim: 16
-  transformer_layers: 2
+  transformer_layers: 1
   transformer_heads: 4
   transformer_ffn_dim: 256
   dcn_cross_layers: 3
@@ -47,7 +47,7 @@ training:
   batch_size: 4096
   eval_batch_size: 8192
   num_workers: 0
-  epochs: 12
+  epochs: 6
   lr: 1.5e-3
   weight_decay: 1.0e-4
   grad_clip_norm: 5.0
