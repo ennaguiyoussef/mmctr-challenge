@@ -278,7 +278,7 @@ def main() -> None:
         print(
             f"Epoch {epoch:02d}/{epochs:02d} | "
             f"tr_loss={tr_stats['loss']:.4f} (seq={tr_stats['seq_loss']:.4f}, cm={tr_stats['cm_loss']:.4f}) | "
-            f"val_R@10={r10:.5f} | val_MRR={mrr:.5f} | {elapsed:.1f}s"
+            f"val_seq={va_stats['val_seq_loss']:.4f} | val_R@10={r10:.5f} | val_MRR={mrr:.5f} | {elapsed:.1f}s"
         )
 
         if r10 > best_r10:

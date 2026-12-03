@@ -136,6 +136,13 @@ def load_unique_user_sequences(
     df = (
         pl.scan_parquet(train_path)
         .select(["user_id", "hist_seq"])
+        .with_columns(
+            pl.col("hist_seq")
+            .cast(pl.List(pl.Int64))
+            .fill_null([])
+            .list.eval(pl.element().filter(pl.element() > 0))
+            .alias("hist_seq")
+        )
         .with_columns(pl.col("hist_seq").list.len().alias("_len"))
         .filter(pl.col("_len") >= min_seq_len)
         .sort("_len", descending=True)
@@ -157,7 +164,7 @@ def load_unique_user_sequences(
             .select(
                 pl.concat_list(
                     [
-                        pl.col("s").cast(pl.List(pl.Int64)).fill_null([]).list.tail(max_seq_len),
+                        pl.col("s").list.tail(max_seq_len),
                         pad_lit,
                     ]
                 )
@@ -167,7 +174,13 @@ def load_unique_user_sequences(
             .to_series()
             .to_numpy()
         )
-        seqs[start:end, :] = store.map_ids(arr)
+        mapped = store.map_ids(arr)
+        # Compact any OOV (mapped == 0) leftwards so valid items are strictly contiguous at 0..len-1
+        for i in range(end - start):
+            row = mapped[i]
+            nz = row[row > 0]
+            if len(nz) > 0:
+                seqs[start + i, : len(nz)] = nz
 
     lens = (seqs > 0).sum(axis=1).astype(np.int32)
     keep = lens >= min_seq_len
@@ -227,6 +240,8 @@ class Task1SequenceLoader:
                 t_pos = batch_lens - 1
 
             targets = batch_seqs[np.arange(bsz), t_pos]
+            if (targets == 0).any():
+                raise RuntimeError("Found PAD target_item=0 in Task 1 batch; sequences must be left-compacted.")
 
             # Build left-padded context of length max_ctx_len ending at t_pos - 1
             ctx = np.zeros((bsz, self.max_ctx_len), dtype=np.int32)
