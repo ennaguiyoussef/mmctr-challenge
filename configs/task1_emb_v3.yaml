@@ -1,0 +1,36 @@
+# Phase 7: Disjoint Task 1 v3 — Hybrid 4-Modality + Collaborative Residual Causal SASRec (max_len=50)
+# Strictly uses NO CTR labels and NO valid/test data.
+experiment_name: "task1_v3_hybrid_causal"
+seed: 42
+
+data:
+  train_file: "train.parquet"
+  item_raw_feature_file: "item_raw_feature.parquet"
+  item_info_file: "item_info.parquet"
+  max_ctx_len: 49
+  min_seq_len: 3
+  val_ratio: 0.05
+
+model:
+  causal_multi: true
+  use_collab_residual: true
+  collab_dropout: 0.35
+  output_emb_dim: 128
+  hidden_dim: 256
+  n_layers: 2
+  n_heads: 4
+  temperature: 0.07
+  cross_modal_weight: 0.1
+  max_causal_positions: 2048
+  dropout: 0.15
+
+training:
+  batch_size: 1024
+  eval_batch_size: 1024
+  epochs: 12
+  lr: 1.0e-3
+  weight_decay: 1.0e-4
+  grad_clip_norm: 5.0
+  use_amp: true
+  early_stopping_patience: 3
+  min_lr: 1.0e-5

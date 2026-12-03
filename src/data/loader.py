@@ -51,7 +51,10 @@ class SplitArrays:
     inter_gap_buckets: Optional[np.ndarray] = None  # (M, max_seq_len), uint8 (0 = PAD, 1..32 = log2 hist[i]-hist[i-1])
     hour_of_day: Optional[np.ndarray] = None  # (M,), uint8 (0..23)
     day_of_week: Optional[np.ndarray] = None  # (M,), uint8 (0..6)
+    week_bucket: Optional[np.ndarray] = None  # (M,), uint8 (0..47 calendar week)
+    ts_norm: Optional[np.ndarray] = None  # (M,), float32 in [0, 1]
     session_span: Optional[np.ndarray] = None  # (M,), float32
+    target_loo_ctr: Optional[np.ndarray] = None  # (M,), float32 leak-free LOO Bayesian item CTR
     likes_level: Optional[np.ndarray] = None  # (M,), int32
     views_level: Optional[np.ndarray] = None  # (M,), int32
     labels: Optional[np.ndarray] = None  # (M,), float32
@@ -166,6 +169,56 @@ def compute_train_item_freq(train_split: SplitArrays, num_items: int) -> np.ndar
     counts[0] = 0.0
     freq = np.log1p(counts) / 10.0
     return freq.astype(np.float32)
+
+
+def compute_train_item_stats(
+    train_split: SplitArrays,
+    num_items: int,
+    prior_weight: float = 20.0,
+    prior_ctr: float = 0.2,
+) -> Dict[str, np.ndarray]:
+    """Compute leak-free item stats strictly from train.parquet + LOO target CTR for train rows."""
+    n = num_items + 1
+    items = train_split.target_item
+    labels = train_split.labels
+    assert labels is not None, "train_split must have labels"
+
+    impr = np.bincount(items, minlength=n).astype(np.float64)
+    clicks = np.bincount(items, weights=labels.astype(np.float64), minlength=n)
+
+    item_freq = np.log1p(impr).astype(np.float32) / 10.0
+    item_freq[0] = 0.0
+
+    item_ctr = ((clicks + prior_weight * prior_ctr) / (impr + prior_weight)).astype(np.float32)
+    item_ctr[0] = prior_ctr
+
+    # Leave-One-Out Bayesian CTR on train rows (strictly zero target leakage!)
+    loo_clicks = clicks[items] - labels.astype(np.float64)
+    loo_impr = np.maximum(impr[items] - 1.0, 0.0)
+    train_loo_ctr = ((loo_clicks + prior_weight * prior_ctr) / (loo_impr + prior_weight)).astype(np.float32)
+
+    # Item first-seen & mean calendar timestamp (normalized in [0, 1]) for video freshness
+    item_first_ts = np.full(n, 0.5, dtype=np.float32)
+    item_mean_ts = np.full(n, 0.5, dtype=np.float32)
+    if train_split.ts_norm is not None:
+        ts = train_split.ts_norm.astype(np.float64)
+        ts_sum = np.bincount(items, weights=ts, minlength=n)
+        valid_i = impr > 0
+        item_mean_ts[valid_i] = (ts_sum[valid_i] / impr[valid_i]).astype(np.float32)
+
+        first_buf = np.full(n, np.inf, dtype=np.float64)
+        np.minimum.at(first_buf, items, ts)
+        item_first_ts[valid_i] = first_buf[valid_i].astype(np.float32)
+        item_first_ts[0] = 0.5
+        item_mean_ts[0] = 0.5
+
+    return {
+        "item_freq": item_freq,
+        "item_ctr": item_ctr,
+        "item_first_ts": item_first_ts,
+        "item_mean_ts": item_mean_ts,
+        "train_loo_ctr": train_loo_ctr,
+    }
 
 
 def _extract_left_padded_chunk(
@@ -313,11 +366,18 @@ def load_split_arrays(
 
     hour_of_day = None
     day_of_week = None
+    week_bucket = None
+    ts_norm = None
     if has_time and target_ts is not None:
         # Handle both seconds and milliseconds timestamps gracefully
         ts_sec = np.where(target_ts > 10_000_000_000, target_ts // 1000, target_ts)
         hour_of_day = ((ts_sec // 3600) % 24).astype(np.uint8)
         day_of_week = ((ts_sec // 86400) % 7).astype(np.uint8)
+        # MicroLens_1M_x2 global calendar span (verified via EDA: 1635975994 .. 1662984165 sec)
+        t_min = 1635975994.0
+        t_span = 27008171.0
+        ts_norm = np.clip((ts_sec.astype(np.float64) - t_min) / t_span, 0.0, 1.0).astype(np.float32)
+        week_bucket = np.clip(((ts_sec - int(t_min)) // 604800), 0, 47).astype(np.uint8)
 
     likes_level = None
     views_level = None
@@ -345,6 +405,8 @@ def load_split_arrays(
         inter_gap_buckets=inter_gap_buckets,
         hour_of_day=hour_of_day,
         day_of_week=day_of_week,
+        week_bucket=week_bucket,
+        ts_norm=ts_norm,
         session_span=session_span,
         likes_level=likes_level,
         views_level=views_level,

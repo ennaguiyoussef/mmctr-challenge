@@ -88,8 +88,14 @@ class FastBatchDataLoader:
                 batch["hour_of_day"] = self._to_tensor(s.hour_of_day[sl], torch.long)
             if s.day_of_week is not None:
                 batch["day_of_week"] = self._to_tensor(s.day_of_week[sl], torch.long)
+            if s.week_bucket is not None:
+                batch["week_bucket"] = self._to_tensor(s.week_bucket[sl], torch.long)
+            if s.ts_norm is not None:
+                batch["ts_norm"] = self._to_tensor(s.ts_norm[sl], torch.float32)
             if s.session_span is not None:
                 batch["session_span"] = self._to_tensor(s.session_span[sl], torch.float32)
+            if s.target_loo_ctr is not None:
+                batch["target_loo_ctr"] = self._to_tensor(s.target_loo_ctr[sl], torch.float32)
             if s.likes_level is not None:
                 batch["likes_level"] = self._to_tensor(s.likes_level[sl], torch.long)
             if s.views_level is not None:

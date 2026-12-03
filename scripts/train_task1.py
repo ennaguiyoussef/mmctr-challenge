@@ -241,6 +241,8 @@ def main() -> None:
         cross_modal_weight=float(m_cfg.get("cross_modal_weight", 0.1)),
         max_causal_positions=int(m_cfg.get("max_causal_positions", 2048)),
         dropout=float(m_cfg.get("dropout", 0.15)),
+        use_collab_residual=bool(m_cfg.get("use_collab_residual", False)),
+        collab_dropout=float(m_cfg.get("collab_dropout", 0.35)),
     ).to(device)
     trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(f"Task1AlignmentModel trainable params: {trainable:,}")

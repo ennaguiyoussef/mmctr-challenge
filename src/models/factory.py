@@ -16,6 +16,9 @@ def build_model(
     item_likes_table: Optional[np.ndarray] = None,
     item_views_table: Optional[np.ndarray] = None,
     item_freq_table: Optional[np.ndarray] = None,
+    item_ctr_table: Optional[np.ndarray] = None,
+    item_first_ts_table: Optional[np.ndarray] = None,
+    item_mean_ts_table: Optional[np.ndarray] = None,
 ) -> nn.Module:
     """Instantiate a single Task 2 CTR neural network from config."""
     name = model_cfg.get("name", "din").lower()
@@ -68,6 +71,9 @@ def build_model(
             item_likes_table=item_likes_table,
             item_views_table=item_views_table,
             item_freq_table=item_freq_table,
+            item_ctr_table=item_ctr_table,
+            item_first_ts_table=item_first_ts_table,
+            item_mean_ts_table=item_mean_ts_table,
             num_tags=metadata.get("num_tags", 0),
             item_likes_cardinality=metadata.get("item_likes_cardinality", 0),
             item_views_cardinality=metadata.get("item_views_cardinality", 0),
@@ -86,6 +92,7 @@ def build_model(
             mlp_hidden_dims=model_cfg.get("mlp_hidden_dims", [512, 256, 128]),
             dropout=model_cfg.get("dropout", 0.25),
             id_dropout=model_cfg.get("id_dropout", 0.30),
+            id_token_mask_prob=model_cfg.get("id_token_mask_prob", 0.0),
             likes_cardinality=metadata.get("likes_cardinality", 0),
             views_cardinality=metadata.get("views_cardinality", 0),
             side_emb_dim=model_cfg.get("side_emb_dim", 16),
@@ -93,6 +100,7 @@ def build_model(
             num_time_buckets=metadata.get("num_time_buckets", 33),
             has_temporal_context=metadata.get("has_temporal_context", True),
             use_v4_enhancements=model_cfg.get("use_v4_enhancements", False),
+            use_v5_freshness_ctr=model_cfg.get("use_v5_freshness_ctr", False),
         )
 
     raise ValueError(

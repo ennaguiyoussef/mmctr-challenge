@@ -58,6 +58,9 @@ class BSTTransformerDINDCN(nn.Module):
         item_likes_table: Optional[np.ndarray] = None,
         item_views_table: Optional[np.ndarray] = None,
         item_freq_table: Optional[np.ndarray] = None,
+        item_ctr_table: Optional[np.ndarray] = None,
+        item_first_ts_table: Optional[np.ndarray] = None,
+        item_mean_ts_table: Optional[np.ndarray] = None,
         num_tags: int = 0,
         item_likes_cardinality: int = 0,
         item_views_cardinality: int = 0,
@@ -76,6 +79,7 @@ class BSTTransformerDINDCN(nn.Module):
         mlp_hidden_dims: Optional[List[int]] = None,
         dropout: float = 0.25,
         id_dropout: float = 0.30,
+        id_token_mask_prob: float = 0.0,
         likes_cardinality: int = 0,
         views_cardinality: int = 0,
         side_emb_dim: int = 16,
@@ -83,11 +87,14 @@ class BSTTransformerDINDCN(nn.Module):
         num_time_buckets: int = 33,
         has_temporal_context: bool = True,
         use_v4_enhancements: bool = False,
+        use_v5_freshness_ctr: bool = False,
     ) -> None:
         super().__init__()
         mlp_hidden_dims = mlp_hidden_dims or [512, 256, 128]
         self.max_seq_len = max_seq_len
         self.use_v4_enhancements = bool(use_v4_enhancements)
+        self.use_v5_freshness_ctr = bool(use_v5_freshness_ctr)
+        self.id_token_mask_prob = float(id_token_mask_prob)
 
         emb_tensor = torch.as_tensor(pretrained_item_emb, dtype=torch.float32)
         num_items_plus_pad, raw_dim = emb_tensor.shape
@@ -157,6 +164,26 @@ class BSTTransformerDINDCN(nn.Module):
             else torch.zeros(num_items_plus_pad, dtype=torch.float32)
         )
         self.register_buffer("item_freq_table", freq_init, persistent=True)
+
+        if self.use_v5_freshness_ctr:
+            ctr_init = (
+                torch.as_tensor(item_ctr_table, dtype=torch.float32)
+                if item_ctr_table is not None
+                else torch.full((num_items_plus_pad,), 0.2, dtype=torch.float32)
+            )
+            fts_init = (
+                torch.as_tensor(item_first_ts_table, dtype=torch.float32)
+                if item_first_ts_table is not None
+                else torch.full((num_items_plus_pad,), 0.5, dtype=torch.float32)
+            )
+            mts_init = (
+                torch.as_tensor(item_mean_ts_table, dtype=torch.float32)
+                if item_mean_ts_table is not None
+                else torch.full((num_items_plus_pad,), 0.5, dtype=torch.float32)
+            )
+            self.register_buffer("item_ctr_table", ctr_init, persistent=True)
+            self.register_buffer("item_first_ts_table", fts_init, persistent=True)
+            self.register_buffer("item_mean_ts_table", mts_init, persistent=True)
 
         fused_in = proj_dim + id_emb_dim + tag_emb_dim + pop_dim + 1
         self.item_fuse = nn.Sequential(
@@ -237,11 +264,18 @@ class BSTTransformerDINDCN(nn.Module):
             self.hour_emb = nn.Embedding(24, 8)
             self.dow_emb = nn.Embedding(7, 8)
             side_total_dim += 16
+            if self.use_v5_freshness_ctr:
+                self.week_emb = nn.Embedding(48, 8)
+                side_total_dim += 8
+            else:
+                self.week_emb = None
         else:
             self.hour_emb = None
             self.dow_emb = None
+            self.week_emb = None
 
         sim_dim_each = 5 if self.use_v4_enhancements else 3
+        v5_scalar_dim = 7 if self.use_v5_freshness_ctr else 0
         scalar_dim = (
             2 * sim_dim_each
             + (4 if self.use_tags else 0)
@@ -249,6 +283,7 @@ class BSTTransformerDINDCN(nn.Module):
             + 2
             + 1
             + (1 if has_time_buckets else 0)
+            + v5_scalar_dim
         )
         d_model_blocks = 9 if self.use_v4_enhancements else 7
         x0_dim = d_model_blocks * d_model + 3 * proj_dim + 3 * id_emb_dim + scalar_dim + side_total_dim
@@ -286,6 +321,9 @@ class BSTTransformerDINDCN(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         mm = self.mm_proj(self.mm_embedding(item_ids))
         id_v = self.id_dropout(self.id_embedding(item_ids))
+        if self.training and self.id_token_mask_prob > 0.0:
+            keep = (torch.rand(item_ids.shape, device=item_ids.device) >= self.id_token_mask_prob).unsqueeze(-1)
+            id_v = id_v * keep.to(id_v.dtype)
         freq_v = self.item_freq_table[item_ids].unsqueeze(-1).to(mm.dtype)
         parts = [mm, id_v, freq_v]
         if self.use_tags:
@@ -432,6 +470,32 @@ class BSTTransformerDINDCN(nn.Module):
             )
             features.append(span)
 
+        if self.use_v5_freshness_ctr:
+            # Leak-free LOO target CTR during train; full-train Bayesian CTR during valid/test
+            tgt_ctr = (
+                batch["target_loo_ctr"].to(seq_tok.dtype)
+                if "target_loo_ctr" in batch
+                else self.item_ctr_table[target_ids].to(seq_tok.dtype)
+            )
+            seq_ctr = self.item_ctr_table[seq_ids].to(seq_tok.dtype)
+            seq_ctr_mean = (seq_ctr * seq_mask.to(seq_tok.dtype)).sum(dim=1) / seq_len_f.to(seq_tok.dtype)
+            ctr_diff = tgt_ctr - seq_ctr_mean
+
+            ts_n = (
+                batch["ts_norm"].to(seq_tok.dtype)
+                if "ts_norm" in batch
+                else torch.full((bsz,), 0.5, dtype=seq_tok.dtype, device=device)
+            )
+            video_age = (ts_n - self.item_first_ts_table[target_ids].to(seq_tok.dtype)).clamp(-1.0, 1.0)
+            viral_offset = (ts_n - self.item_mean_ts_table[target_ids].to(seq_tok.dtype)).clamp(-1.0, 1.0)
+            abs_viral = viral_offset.abs()
+
+            v5_feats = torch.stack(
+                [tgt_ctr, seq_ctr_mean, ctr_diff, ts_n, video_age, viral_offset, abs_viral],
+                dim=-1,
+            )
+            features.append(v5_feats)
+
         if self.likes_emb is not None and "likes_level" in batch:
             likes_idx = batch["likes_level"].clamp(0, self.likes_emb.num_embeddings - 1)
             features.append(self.likes_emb(likes_idx))
@@ -443,6 +507,8 @@ class BSTTransformerDINDCN(nn.Module):
         if self.has_temporal_context and self.hour_emb is not None and self.dow_emb is not None:
             features.append(self.hour_emb(batch["hour_of_day"].clamp(0, 23)))
             features.append(self.dow_emb(batch["day_of_week"].clamp(0, 6)))
+            if self.week_emb is not None and "week_bucket" in batch:
+                features.append(self.week_emb(batch["week_bucket"].clamp(0, 47)))
 
         x0 = self.x0_norm(torch.cat(features, dim=-1))
         cross_out = self.cross_net(x0)

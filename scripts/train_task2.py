@@ -12,6 +12,7 @@ from typing import Dict, Optional, Tuple
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import yaml
 from tqdm import tqdm
 
@@ -20,9 +21,23 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from src.data import build_dataloader, load_item_embeddings, load_split_arrays
-from src.data.loader import compute_train_item_freq, infer_side_feature_cardinalities
+from src.data.loader import compute_train_item_stats, infer_side_feature_cardinalities
 from src.models import build_model
 from src.utils import ModelEMA, evaluate_predictions, save_checkpoint, seed_everything
+
+
+def pairwise_auc_loss(logits: torch.Tensor, labels: torch.Tensor, max_pos: int = 256, max_neg: int = 512) -> torch.Tensor:
+    """Fast in-batch pairwise logistic ranking loss directly optimizing ROC-AUC."""
+    pos = logits[labels > 0.5].float()
+    neg = logits[labels < 0.5].float()
+    if pos.numel() == 0 or neg.numel() == 0:
+        return torch.tensor(0.0, device=logits.device)
+    if pos.numel() > max_pos:
+        pos = pos[torch.randperm(pos.numel(), device=logits.device)[:max_pos]]
+    if neg.numel() > max_neg:
+        neg = neg[torch.randperm(neg.numel(), device=logits.device)[:max_neg]]
+    diff = pos.unsqueeze(1) - neg.unsqueeze(0)  # (P, N)
+    return F.softplus(-diff).mean()
 
 
 def move_batch_to_device(
@@ -40,6 +55,7 @@ def train_one_epoch(
     device: torch.device,
     use_amp: bool,
     grad_clip_norm: float,
+    pairwise_auc_weight: float = 0.0,
     step_scheduler: Optional[torch.optim.lr_scheduler.LRScheduler] = None,
     ema: Optional[ModelEMA] = None,
     half_epoch_callback=None,
@@ -57,6 +73,8 @@ def train_one_epoch(
         with torch.amp.autocast(device_type=device.type, enabled=use_amp):
             logits = model(batch)
             loss = criterion(logits, labels)
+            if pairwise_auc_weight > 0.0:
+                loss = loss + pairwise_auc_weight * pairwise_auc_loss(logits, labels)
 
         scaler.scale(loss).backward()
         if grad_clip_norm > 0:
@@ -180,7 +198,8 @@ def main() -> None:
     )
     print(f"Train samples: {len(train_split.target_item):,} | Valid samples: {len(valid_split.target_item):,}")
 
-    item_freq_table = compute_train_item_freq(train_split, emb_store.num_items)
+    item_stats = compute_train_item_stats(train_split, emb_store.num_items)
+    train_split.target_loo_ctr = item_stats["train_loo_ctr"]
 
     metadata = infer_side_feature_cardinalities(train_split, valid_split)
     metadata["emb_dim"] = emb_store.emb_dim
@@ -211,7 +230,10 @@ def main() -> None:
         item_tags_table=emb_store.item_tags,
         item_likes_table=emb_store.item_likes,
         item_views_table=emb_store.item_views,
-        item_freq_table=item_freq_table,
+        item_freq_table=item_stats["item_freq"],
+        item_ctr_table=item_stats["item_ctr"],
+        item_first_ts_table=item_stats["item_first_ts"],
+        item_mean_ts_table=item_stats["item_mean_ts"],
     ).to(device)
     trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(f"Model: {cfg['model']['name']} | Trainable params: {trainable_params:,}")
@@ -276,6 +298,7 @@ def main() -> None:
     patience = int(train_cfg.get("early_stopping_patience", 3))
     grad_clip = float(train_cfg.get("grad_clip_norm", 5.0))
     eval_half = bool(train_cfg.get("eval_half_epoch", False))
+    pairwise_auc_weight = float(train_cfg.get("pairwise_auc_weight", 0.0))
 
     best_auc = 0.0
     no_improve = 0
@@ -346,6 +369,7 @@ def main() -> None:
             device,
             use_amp,
             grad_clip,
+            pairwise_auc_weight=pairwise_auc_weight,
             step_scheduler=scheduler if use_step_sched else None,
             ema=ema,
             half_epoch_callback=_half_cb if eval_half else None,

@@ -8,7 +8,7 @@ from src.data.task1_loader import Task1MultimodalStore
 
 
 class MultimodalItemEncoder(nn.Module):
-    """4-modality gated encoder: (BERT, CLIPRN50, base_emb_d128, tags+likes+views) -> L2-norm 128-d."""
+    """4-modality gated encoder (+ optional regularized collaborative residual) -> L2-norm 128-d."""
 
     def __init__(
         self,
@@ -18,9 +18,12 @@ class MultimodalItemEncoder(nn.Module):
         tag_emb_dim: int = 32,
         side_emb_dim: int = 16,
         dropout: float = 0.15,
+        use_collab_residual: bool = False,
+        collab_dropout: float = 0.35,
     ) -> None:
         super().__init__()
         self.output_dim = output_dim
+        self.use_collab_residual = bool(use_collab_residual)
 
         self.register_buffer("txt_table", torch.from_numpy(store.txt_emb), persistent=False)
         self.register_buffer("img_table", torch.from_numpy(store.img_emb), persistent=False)
@@ -28,6 +31,18 @@ class MultimodalItemEncoder(nn.Module):
         self.register_buffer("tags_table", torch.from_numpy(store.item_tags).long(), persistent=False)
         self.register_buffer("likes_table", torch.from_numpy(store.likes_level).long(), persistent=False)
         self.register_buffer("views_table", torch.from_numpy(store.views_level).long(), persistent=False)
+
+        if self.use_collab_residual:
+            self.collab_emb = nn.Embedding(store.num_items + 1, output_dim, padding_idx=0)
+            nn.init.normal_(self.collab_emb.weight, mean=0.0, std=0.02)
+            with torch.no_grad():
+                self.collab_emb.weight[0].zero_()
+            self.collab_drop = nn.Dropout(collab_dropout)
+            self.collab_scale = nn.Parameter(torch.tensor(0.3))
+        else:
+            self.collab_emb = None
+            self.collab_drop = None
+            self.collab_scale = None
 
         self.txt_proj = nn.Sequential(
             nn.LayerNorm(store.txt_dim),
@@ -105,7 +120,10 @@ class MultimodalItemEncoder(nn.Module):
             + weights[:, 2:3] * base_h
             + weights[:, 3:4] * meta_h
         )
-        fused = self.out_norm(gated + self.fuse_head(cat_h))
+        fused = gated + self.fuse_head(cat_h)
+        if self.use_collab_residual and self.collab_emb is not None and self.collab_drop is not None:
+            fused = fused + self.collab_scale * self.collab_drop(self.collab_emb(item_ids))
+        fused = self.out_norm(fused)
         fused = F.normalize(fused.float(), p=2, dim=-1, eps=1e-6).to(txt_h.dtype)
 
         valid = (item_ids > 0).unsqueeze(-1).to(fused.dtype)
@@ -127,6 +145,8 @@ class Task1AlignmentModel(nn.Module):
         cross_modal_weight: float = 0.1,
         max_causal_positions: int = 2048,
         dropout: float = 0.15,
+        use_collab_residual: bool = False,
+        collab_dropout: float = 0.35,
     ) -> None:
         super().__init__()
         self.item_encoder = MultimodalItemEncoder(
@@ -134,6 +154,8 @@ class Task1AlignmentModel(nn.Module):
             output_dim=output_dim,
             hidden_dim=hidden_dim,
             dropout=dropout,
+            use_collab_residual=use_collab_residual,
+            collab_dropout=collab_dropout,
         )
         self.pos_emb = nn.Embedding(max_ctx_len, output_dim)
         enc_layer = nn.TransformerEncoderLayer(
