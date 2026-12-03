@@ -27,6 +27,12 @@ class MMCTRDataset(Dataset):
         }
         if self.split.time_buckets is not None:
             sample["time_buckets"] = torch.from_numpy(self.split.time_buckets[idx]).long()
+        if self.split.hour_of_day is not None:
+            sample["hour_of_day"] = torch.tensor(self.split.hour_of_day[idx], dtype=torch.long)
+        if self.split.day_of_week is not None:
+            sample["day_of_week"] = torch.tensor(self.split.day_of_week[idx], dtype=torch.long)
+        if self.split.session_span is not None:
+            sample["session_span"] = torch.tensor(self.split.session_span[idx], dtype=torch.float32)
         if self.split.likes_level is not None:
             sample["likes_level"] = torch.tensor(self.split.likes_level[idx], dtype=torch.long)
         if self.split.views_level is not None:
@@ -61,44 +67,33 @@ class FastBatchDataLoader:
         return t.pin_memory() if self.pin_memory else t
 
     def __iter__(self) -> Iterator[Dict[str, torch.Tensor]]:
-        if self.shuffle:
-            indices = np.random.permutation(self.n_samples).astype(np.int32)
-        else:
-            indices = None
-
+        indices = np.random.permutation(self.n_samples).astype(np.int32) if self.shuffle else None
         s = self.split
+
         for start in range(0, self.n_samples, self.batch_size):
             end = min(start + self.batch_size, self.n_samples)
-            if indices is not None:
-                idx = indices[start:end]
-                target = s.target_item[idx]
-                seq = s.item_seq[idx]
-                tb = s.time_buckets[idx] if s.time_buckets is not None else None
-                likes = s.likes_level[idx] if s.likes_level is not None else None
-                views = s.views_level[idx] if s.views_level is not None else None
-                labels = s.labels[idx] if s.labels is not None else None
-            else:
-                target = s.target_item[start:end]
-                seq = s.item_seq[start:end]
-                tb = s.time_buckets[start:end] if s.time_buckets is not None else None
-                likes = s.likes_level[start:end] if s.likes_level is not None else None
-                views = s.views_level[start:end] if s.views_level is not None else None
-                labels = s.labels[start:end] if s.labels is not None else None
+            sl = indices[start:end] if indices is not None else slice(start, end)
 
-            seq_t = self._to_tensor(seq, torch.long)
+            seq_t = self._to_tensor(s.item_seq[sl], torch.long)
             batch: Dict[str, torch.Tensor] = {
-                "target_item": self._to_tensor(target, torch.long),
+                "target_item": self._to_tensor(s.target_item[sl], torch.long),
                 "item_seq": seq_t,
                 "seq_mask": seq_t > 0,
             }
-            if tb is not None:
-                batch["time_buckets"] = self._to_tensor(tb, torch.long)
-            if likes is not None:
-                batch["likes_level"] = self._to_tensor(likes, torch.long)
-            if views is not None:
-                batch["views_level"] = self._to_tensor(views, torch.long)
-            if labels is not None:
-                batch["label"] = self._to_tensor(labels, torch.float32)
+            if s.time_buckets is not None:
+                batch["time_buckets"] = self._to_tensor(s.time_buckets[sl], torch.long)
+            if s.hour_of_day is not None:
+                batch["hour_of_day"] = self._to_tensor(s.hour_of_day[sl], torch.long)
+            if s.day_of_week is not None:
+                batch["day_of_week"] = self._to_tensor(s.day_of_week[sl], torch.long)
+            if s.session_span is not None:
+                batch["session_span"] = self._to_tensor(s.session_span[sl], torch.float32)
+            if s.likes_level is not None:
+                batch["likes_level"] = self._to_tensor(s.likes_level[sl], torch.long)
+            if s.views_level is not None:
+                batch["views_level"] = self._to_tensor(s.views_level[sl], torch.long)
+            if s.labels is not None:
+                batch["label"] = self._to_tensor(s.labels[sl], torch.float32)
             yield batch
 
 
@@ -110,7 +105,7 @@ def build_dataloader(
     pin_memory: bool = True,
 ) -> FastBatchDataLoader:
     """Create a vectorized FastBatchDataLoader (no multi-worker RAM duplication in Colab)."""
-    del num_workers  # unused: vectorized batch slicing runs in-process without Python row loops
+    del num_workers
     return FastBatchDataLoader(
         split=split,
         batch_size=batch_size,

@@ -19,7 +19,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from src.data import build_dataloader, load_item_embeddings, load_split_arrays
-from src.data.loader import infer_side_feature_cardinalities
+from src.data.loader import compute_train_item_freq, infer_side_feature_cardinalities
 from src.models import build_model
 from src.utils import evaluate_predictions, save_checkpoint, seed_everything
 
@@ -130,6 +130,7 @@ def main() -> None:
     cols_cfg = data_cfg["columns"]
     emb_path = Path(args.emb_path) if args.emb_path else data_dir / data_cfg["item_emb_file"]
     item_info_path = data_dir / data_cfg.get("item_info_file", "item_info.parquet")
+    item_raw_path = data_dir / data_cfg.get("item_raw_feature_file", "item_raw_feature.parquet")
 
     print(f"Device: {device} | AMP: {use_amp}")
     print(f"Loading item embeddings from: {emb_path}")
@@ -138,6 +139,7 @@ def main() -> None:
         item_id_col=cols_cfg["emb_item_id"],
         emb_col=cols_cfg["emb_vector"],
         item_info_path=item_info_path,
+        item_raw_feature_path=item_raw_path,
         tags_col=cols_cfg.get("item_tags", "item_tags"),
     )
     print(
@@ -170,10 +172,14 @@ def main() -> None:
     )
     print(f"Train samples: {len(train_split.target_item):,} | Valid samples: {len(valid_split.target_item):,}")
 
+    item_freq_table = compute_train_item_freq(train_split, emb_store.num_items)
+
     metadata = infer_side_feature_cardinalities(train_split, valid_split)
     metadata["emb_dim"] = emb_store.emb_dim
     metadata["num_items"] = emb_store.num_items
     metadata["num_tags"] = emb_store.num_tags
+    metadata["item_likes_cardinality"] = emb_store.item_likes_cardinality
+    metadata["item_views_cardinality"] = emb_store.item_views_cardinality
     metadata["max_seq_len"] = max_seq_len
 
     train_cfg = cfg["training"]
@@ -195,6 +201,9 @@ def main() -> None:
         emb_store.embeddings,
         metadata,
         item_tags_table=emb_store.item_tags,
+        item_likes_table=emb_store.item_likes,
+        item_views_table=emb_store.item_views,
+        item_freq_table=item_freq_table,
     ).to(device)
     trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(f"Model: {cfg['model']['name']} | Trainable params: {trainable_params:,}")

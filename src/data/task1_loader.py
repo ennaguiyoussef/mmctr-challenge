@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 import math
 from pathlib import Path
-from typing import Dict, Iterator, Tuple
+from typing import Dict, Iterator, Optional, Tuple
 
 import numpy as np
 import polars as pl
@@ -15,6 +15,7 @@ class Task1MultimodalStore:
     sorted_item_ids: np.ndarray  # (N,), int64
     txt_emb: np.ndarray  # (N + 1, 768), float32
     img_emb: np.ndarray  # (N + 1, 1024), float32
+    base_emb: np.ndarray  # (N + 1, 128), float32 (provided item_emb_d128)
     item_tags: np.ndarray  # (N + 1, T), int32
     likes_level: np.ndarray  # (N + 1,), int32
     views_level: np.ndarray  # (N + 1,), int32
@@ -34,6 +35,10 @@ class Task1MultimodalStore:
     def img_dim(self) -> int:
         return int(self.img_emb.shape[1])
 
+    @property
+    def base_dim(self) -> int:
+        return int(self.base_emb.shape[1])
+
     def map_ids(self, raw_ids: np.ndarray) -> np.ndarray:
         raw = np.asarray(raw_ids, dtype=np.int64)
         orig_shape = raw.shape
@@ -51,7 +56,7 @@ def load_task1_multimodal_features(
     raw_feature_file: str = "item_raw_feature.parquet",
     item_info_file: str = "item_info.parquet",
 ) -> Task1MultimodalStore:
-    """Load BERT text, CLIP image, tags, likes_level, views_level for all items."""
+    """Load BERT text, CLIP image, base 128-d emb, tags, likes_level, views_level for all items."""
     data_dir = Path(data_dir)
     raw_df = (
         pl.read_parquet(
@@ -64,19 +69,16 @@ def load_task1_multimodal_features(
     info_df = (
         pl.read_parquet(
             data_dir / item_info_file,
-            columns=["item_id", "item_tags"],
+            columns=["item_id", "item_tags", "item_emb_d128"],
         )
         .filter(pl.col("item_id") != 0)
         .sort("item_id")
     )
 
-    # Use item_info item_id universe (all 91,717 items) as canonical order
     sorted_ids = info_df["item_id"].to_numpy().astype(np.int64, copy=False)
     n_items = len(sorted_ids)
-
     joined = info_df.join(raw_df, on="item_id", how="left")
 
-    # Extract fixed-width tags
     tag_series = joined["item_tags"]
     if isinstance(tag_series.dtype, pl.Array):
         raw_tags = np.nan_to_num(tag_series.to_numpy(), nan=0).astype(np.int32, copy=False)
@@ -85,7 +87,6 @@ def load_task1_multimodal_features(
     raw_tags = np.clip(raw_tags, 0, None)
     item_tags = np.vstack([np.zeros((1, raw_tags.shape[1]), dtype=np.int32), raw_tags])
 
-    # Extract BERT (768-d) and CLIPRN50 (1024-d) safely handling any missing rows
     def _extract_vec(col_name: str, expected_dim: int) -> np.ndarray:
         s = joined[col_name]
         if isinstance(s.dtype, pl.Array) and s.null_count() == 0:
@@ -100,6 +101,7 @@ def load_task1_multimodal_features(
 
     txt_emb = _extract_vec("txt_emb_BERT", 768)
     img_emb = _extract_vec("img_emb_CLIPRN50", 1024)
+    base_emb = _extract_vec("item_emb_d128", 128)
 
     likes = np.clip(joined["likes_level"].fill_null(0).to_numpy(), 0, None).astype(np.int32)
     views = np.clip(joined["views_level"].fill_null(0).to_numpy(), 0, None).astype(np.int32)
@@ -110,6 +112,7 @@ def load_task1_multimodal_features(
         sorted_item_ids=sorted_ids,
         txt_emb=txt_emb,
         img_emb=img_emb,
+        base_emb=base_emb,
         item_tags=item_tags,
         likes_level=likes_level,
         views_level=views_level,
@@ -128,11 +131,7 @@ def load_unique_user_sequences(
     seed: int = 42,
     chunk_size: int = 500_000,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Extract one longest unlabeled hist_seq per unique train user for Task 1 alignment.
-
-    Strictly uses NO CTR labels and NO valid/test data.
-    Returns (train_seqs, train_lens, val_seqs, val_lens) where seqs are right-padded (M, max_seq_len).
-    """
+    """Extract one longest unlabeled hist_seq per unique train user (strictly no CTR labels)."""
     df = (
         pl.scan_parquet(train_path)
         .select(["user_id", "hist_seq"])
@@ -175,7 +174,6 @@ def load_unique_user_sequences(
             .to_numpy()
         )
         mapped = store.map_ids(arr)
-        # Compact any OOV (mapped == 0) leftwards so valid items are strictly contiguous at 0..len-1
         for i in range(end - start):
             row = mapped[i]
             nz = row[row > 0]
@@ -197,7 +195,7 @@ def load_unique_user_sequences(
 
 
 class Task1SequenceLoader:
-    """Fast vectorized sequence batcher with random prefix->next-item sampling per epoch."""
+    """Fast vectorized sequence batcher supporting single-target and causal multi-position modes."""
 
     def __init__(
         self,
@@ -207,6 +205,7 @@ class Task1SequenceLoader:
         max_ctx_len: int = 32,
         shuffle: bool = True,
         random_crop: bool = True,
+        causal_multi: bool = False,
     ) -> None:
         self.seqs = seqs
         self.lens = lens
@@ -214,6 +213,7 @@ class Task1SequenceLoader:
         self.max_ctx_len = int(max_ctx_len)
         self.shuffle = bool(shuffle)
         self.random_crop = bool(random_crop)
+        self.causal_multi = bool(causal_multi)
         self.n_samples = len(seqs)
         self.n_batches = math.ceil(self.n_samples / self.batch_size)
 
@@ -233,17 +233,28 @@ class Task1SequenceLoader:
             batch_lens = self.lens[idx]  # (B,) >= 3
             bsz = len(idx)
 
+            if self.causal_multi:
+                # Right-padded input_seq = seq[:, :-1], target_seq = seq[:, 1:]
+                inp = batch_seqs[:, : self.max_ctx_len]
+                tgt = batch_seqs[:, 1 : self.max_ctx_len + 1]
+                inp_t = torch.from_numpy(inp).long()
+                tgt_t = torch.from_numpy(tgt).long()
+                yield {
+                    "input_seq": inp_t,
+                    "target_seq": tgt_t,
+                    "valid_mask": (inp_t > 0) & (tgt_t > 0),
+                }
+                continue
+
             if self.random_crop:
-                # Sample target position t in [2, length - 1]
                 t_pos = (np.random.rand(bsz) * (batch_lens - 2)).astype(np.int32) + 2
             else:
                 t_pos = batch_lens - 1
 
             targets = batch_seqs[np.arange(bsz), t_pos]
             if (targets == 0).any():
-                raise RuntimeError("Found PAD target_item=0 in Task 1 batch; sequences must be left-compacted.")
+                raise RuntimeError("Found PAD target_item=0 in Task 1 batch.")
 
-            # Build left-padded context of length max_ctx_len ending at t_pos - 1
             ctx = np.zeros((bsz, self.max_ctx_len), dtype=np.int32)
             for i in range(bsz):
                 t = int(t_pos[i])

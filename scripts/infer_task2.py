@@ -74,6 +74,7 @@ def main() -> None:
     cols_cfg = data_cfg["columns"]
     emb_path = Path(args.emb_path) if args.emb_path else data_dir / data_cfg["item_emb_file"]
     item_info_path = data_dir / data_cfg.get("item_info_file", "item_info.parquet")
+    item_raw_path = data_dir / data_cfg.get("item_raw_feature_file", "item_raw_feature.parquet")
 
     print(f"Loading item embeddings from: {emb_path}")
     emb_store = load_item_embeddings(
@@ -81,6 +82,7 @@ def main() -> None:
         item_id_col=cols_cfg["emb_item_id"],
         emb_col=cols_cfg["emb_vector"],
         item_info_path=item_info_path,
+        item_raw_feature_path=item_raw_path,
         tags_col=cols_cfg.get("item_tags", "item_tags"),
     )
 
@@ -105,6 +107,8 @@ def main() -> None:
         emb_store.embeddings,
         metadata,
         item_tags_table=emb_store.item_tags,
+        item_likes_table=emb_store.item_likes,
+        item_views_table=emb_store.item_views,
     ).to(device)
     ckpt = load_checkpoint(args.checkpoint, model=model, map_location=device)
     print(

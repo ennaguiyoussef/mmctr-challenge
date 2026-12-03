@@ -44,13 +44,20 @@ def train_one_epoch(
     n_steps = 0
 
     for batch in tqdm(loader, desc="Task1 Train", leave=False):
-        ctx_seq = batch["ctx_seq"].to(device, non_blocking=True)
-        ctx_mask = batch["ctx_mask"].to(device, non_blocking=True)
-        target_item = batch["target_item"].to(device, non_blocking=True)
-
         optimizer.zero_grad(set_to_none=True)
         with torch.amp.autocast(device_type=device.type, enabled=use_amp):
-            out = model(ctx_seq, ctx_mask, target_item)
+            if "input_seq" in batch:
+                out = model.forward_causal(
+                    batch["input_seq"].to(device, non_blocking=True),
+                    batch["target_seq"].to(device, non_blocking=True),
+                    batch["valid_mask"].to(device, non_blocking=True),
+                )
+            else:
+                out = model(
+                    batch["ctx_seq"].to(device, non_blocking=True),
+                    batch["ctx_mask"].to(device, non_blocking=True),
+                    batch["target_item"].to(device, non_blocking=True),
+                )
             loss = out["loss"]
 
         scaler.scale(loss).backward()
@@ -201,13 +208,17 @@ def main() -> None:
     print(f"Unique train users: {len(tr_seqs):,} | Task 1 val users: {len(va_seqs):,}")
 
     train_cfg = cfg["training"]
+    m_cfg = cfg["model"]
+    causal_multi = bool(m_cfg.get("causal_multi", False))
+
     train_loader = Task1SequenceLoader(
         tr_seqs,
         tr_lens,
         batch_size=int(train_cfg["batch_size"]),
         max_ctx_len=max_ctx_len,
         shuffle=True,
-        random_crop=True,
+        random_crop=not causal_multi,
+        causal_multi=causal_multi,
     )
     val_loader = Task1SequenceLoader(
         va_seqs,
@@ -216,18 +227,19 @@ def main() -> None:
         max_ctx_len=max_ctx_len,
         shuffle=False,
         random_crop=False,
+        causal_multi=False,
     )
 
-    m_cfg = cfg["model"]
     model = Task1AlignmentModel(
         store=store,
         output_dim=int(m_cfg.get("output_emb_dim", 128)),
         hidden_dim=int(m_cfg.get("hidden_dim", 256)),
         max_ctx_len=max_ctx_len,
-        n_layers=int(m_cfg.get("n_layers", 1)),
+        n_layers=int(m_cfg.get("n_layers", 2)),
         n_heads=int(m_cfg.get("n_heads", 4)),
         temperature=float(m_cfg.get("temperature", 0.07)),
         cross_modal_weight=float(m_cfg.get("cross_modal_weight", 0.1)),
+        max_causal_positions=int(m_cfg.get("max_causal_positions", 2048)),
         dropout=float(m_cfg.get("dropout", 0.15)),
     ).to(device)
     trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)

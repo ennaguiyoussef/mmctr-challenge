@@ -1,6 +1,6 @@
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
 import polars as pl
@@ -13,7 +13,11 @@ class ItemEmbeddingStore:
     sorted_item_ids: np.ndarray  # shape: (N,), int64, sorted ascending (excludes 0)
     embeddings: np.ndarray  # shape: (N + 1, D), float32; row 0 is zeros
     item_tags: Optional[np.ndarray] = None  # shape: (N + 1, T), int32; row 0 is zeros
+    item_likes: Optional[np.ndarray] = None  # shape: (N + 1,), int32; row 0 is 0
+    item_views: Optional[np.ndarray] = None  # shape: (N + 1,), int32; row 0 is 0
     num_tags: int = 0
+    item_likes_cardinality: int = 0
+    item_views_cardinality: int = 0
 
     @property
     def num_items(self) -> int:
@@ -44,6 +48,9 @@ class SplitArrays:
     target_item: np.ndarray  # (M,), int32
     item_seq: np.ndarray  # (M, max_seq_len), int32 (left-padded with 0)
     time_buckets: Optional[np.ndarray] = None  # (M, max_seq_len), uint8 (0 = PAD, 1..32 = log2 gap)
+    hour_of_day: Optional[np.ndarray] = None  # (M,), uint8 (0..23)
+    day_of_week: Optional[np.ndarray] = None  # (M,), uint8 (0..6)
+    session_span: Optional[np.ndarray] = None  # (M,), float32
     likes_level: Optional[np.ndarray] = None  # (M,), int32
     views_level: Optional[np.ndarray] = None  # (M,), int32
     labels: Optional[np.ndarray] = None  # (M,), float32
@@ -55,9 +62,10 @@ def load_item_embeddings(
     item_id_col: str = "item_id",
     emb_col: str = "item_emb_d128",
     item_info_path: Optional[str | Path] = None,
+    item_raw_feature_path: Optional[str | Path] = None,
     tags_col: str = "item_tags",
 ) -> ItemEmbeddingStore:
-    """Load 128-d item embeddings (and optional item_tags) into contiguous matrices."""
+    """Load 128-d item embeddings + optional item_tags & item likes/views lookup tables."""
     emb_path = Path(emb_path)
     df = pl.read_parquet(emb_path)
 
@@ -67,7 +75,6 @@ def load_item_embeddings(
             f"Found: {df.columns}"
         )
 
-    # Exclude item_id == 0 so index 0 is strictly reserved for PAD/OOV
     cols = [item_id_col, emb_col]
     has_tags_in_emb = tags_col in df.columns
     if has_tags_in_emb:
@@ -88,7 +95,9 @@ def load_item_embeddings(
     pad_row = np.zeros((1, raw_embs.shape[1]), dtype=np.float32)
     embeddings = np.vstack([pad_row, raw_embs])
 
-    # Optionally load item_tags from emb_path or separate item_info_path
+    base_ids = pl.DataFrame({item_id_col: sorted_item_ids})
+
+    # Load item_tags
     item_tags: Optional[np.ndarray] = None
     num_tags = 0
     tags_df = None
@@ -103,8 +112,6 @@ def load_item_embeddings(
             )
 
     if tags_df is not None:
-        # Align tags to sorted_item_ids order
-        base_ids = pl.DataFrame({item_id_col: sorted_item_ids})
         aligned = base_ids.join(tags_df, on=item_id_col, how="left")
         tag_series = aligned[tags_col]
         if isinstance(tag_series.dtype, pl.Array):
@@ -114,16 +121,50 @@ def load_item_embeddings(
                 [t if t is not None else [0] * 5 for t in tag_series.to_list()]
             ).astype(np.int32, copy=False)
         raw_tags = np.clip(raw_tags, 0, None)
-        pad_tag = np.zeros((1, raw_tags.shape[1]), dtype=np.int32)
-        item_tags = np.vstack([pad_tag, raw_tags])
+        item_tags = np.vstack([np.zeros((1, raw_tags.shape[1]), dtype=np.int32), raw_tags])
         num_tags = int(item_tags.max()) + 1
+
+    # Load per-item likes_level & views_level from item_raw_feature.parquet (for sequence items!)
+    item_likes: Optional[np.ndarray] = None
+    item_views: Optional[np.ndarray] = None
+    item_likes_card = 0
+    item_views_card = 0
+    if item_raw_feature_path is not None and Path(item_raw_feature_path).exists():
+        raw_schema = pl.read_parquet_schema(item_raw_feature_path)
+        if item_id_col in raw_schema and "likes_level" in raw_schema and "views_level" in raw_schema:
+            meta_df = (
+                pl.read_parquet(
+                    item_raw_feature_path,
+                    columns=[item_id_col, "likes_level", "views_level"],
+                )
+                .filter(pl.col(item_id_col) != 0)
+            )
+            aligned_m = base_ids.join(meta_df, on=item_id_col, how="left")
+            l_arr = np.clip(aligned_m["likes_level"].fill_null(0).to_numpy(), 0, None).astype(np.int32)
+            v_arr = np.clip(aligned_m["views_level"].fill_null(0).to_numpy(), 0, None).astype(np.int32)
+            item_likes = np.concatenate([[0], l_arr])
+            item_views = np.concatenate([[0], v_arr])
+            item_likes_card = int(item_likes.max()) + 2
+            item_views_card = int(item_views.max()) + 2
 
     return ItemEmbeddingStore(
         sorted_item_ids=sorted_item_ids,
         embeddings=embeddings,
         item_tags=item_tags,
+        item_likes=item_likes,
+        item_views=item_views,
         num_tags=num_tags,
+        item_likes_cardinality=item_likes_card,
+        item_views_cardinality=item_views_card,
     )
+
+
+def compute_train_item_freq(train_split: SplitArrays, num_items: int) -> np.ndarray:
+    """Compute normalized log1p(train_count) per item index (0..num_items) strictly from train."""
+    counts = np.bincount(train_split.target_item, minlength=num_items + 1).astype(np.float32)
+    counts[0] = 0.0
+    freq = np.log1p(counts) / 10.0
+    return freq.astype(np.float32)
 
 
 def _extract_left_padded_chunk(
@@ -166,12 +207,13 @@ def _extract_and_map_sequences(
     ts_series: Optional[pl.Series] = None,
     target_ts: Optional[np.ndarray] = None,
     chunk_size: int = 500_000,
-) -> tuple[np.ndarray, Optional[np.ndarray]]:
-    """Vectorized chunked extraction of left-padded item_seq and uint8 time-gap buckets."""
+) -> Tuple[np.ndarray, Optional[np.ndarray], Optional[np.ndarray]]:
+    """Vectorized chunked extraction of left-padded item_seq, uint8 time buckets, and session_span."""
     n_rows = len(seq_series)
     out_seq = np.zeros((n_rows, max_seq_len), dtype=np.int32)
     use_time = ts_series is not None and target_ts is not None
     out_tb = np.zeros((n_rows, max_seq_len), dtype=np.uint8) if use_time else None
+    out_span = np.zeros((n_rows,), dtype=np.float32) if use_time else None
 
     for start in range(0, n_rows, chunk_size):
         end = min(start + chunk_size, n_rows)
@@ -179,17 +221,21 @@ def _extract_and_map_sequences(
         mapped = emb_store.map_ids(raw_seq)
         out_seq[start:end, :] = mapped
 
-        if use_time and out_tb is not None:
+        if use_time and out_tb is not None and out_span is not None:
             raw_ts = _extract_left_padded_chunk(ts_series.slice(start, end - start), max_seq_len)
             t_cur = target_ts[start:end, None]
             delta = np.maximum(t_cur - raw_ts, 0).astype(np.float64)
-            # Bucket 0 reserved for PAD; valid deltas mapped to 1..32 via log2(delta + 1)
             buckets = np.floor(np.log2(delta + 1.0)).astype(np.int32) + 1
             buckets = np.clip(buckets, 1, 32).astype(np.uint8)
             valid_mask = (mapped > 0) & (raw_ts > 0)
             out_tb[start:end, :] = np.where(valid_mask, buckets, 0)
 
-    return out_seq, out_tb
+            # Session span: log1p(max_delta across valid history) / 20.0
+            valid_delta = np.where(valid_mask, delta, 0.0)
+            max_delta = valid_delta.max(axis=1)
+            out_span[start:end] = (np.log1p(max_delta) / 20.0).astype(np.float32)
+
+    return out_seq, out_tb, out_span
 
 
 def load_split_arrays(
@@ -245,13 +291,21 @@ def load_split_arrays(
     target_ts = df[ts_col].fill_null(0).to_numpy().astype(np.int64, copy=False) if has_time else None
     ts_series = df[seq_ts_col] if has_time else None
 
-    item_seq, time_buckets = _extract_and_map_sequences(
+    item_seq, time_buckets, session_span = _extract_and_map_sequences(
         df[seq_col],
         emb_store=emb_store,
         max_seq_len=max_seq_len,
         ts_series=ts_series,
         target_ts=target_ts,
     )
+
+    hour_of_day = None
+    day_of_week = None
+    if has_time and target_ts is not None:
+        # Handle both seconds and milliseconds timestamps gracefully
+        ts_sec = np.where(target_ts > 10_000_000_000, target_ts // 1000, target_ts)
+        hour_of_day = ((ts_sec // 3600) % 24).astype(np.uint8)
+        day_of_week = ((ts_sec // 86400) % 7).astype(np.uint8)
 
     likes_level = None
     views_level = None
@@ -276,6 +330,9 @@ def load_split_arrays(
         target_item=target_item,
         item_seq=item_seq,
         time_buckets=time_buckets,
+        hour_of_day=hour_of_day,
+        day_of_week=day_of_week,
+        session_span=session_span,
         likes_level=likes_level,
         views_level=views_level,
         labels=labels,
@@ -292,7 +349,8 @@ def infer_side_feature_cardinalities(
         "likes_cardinality": 0,
         "views_cardinality": 0,
         "has_time_buckets": train_split.time_buckets is not None,
-        "num_time_buckets": 33,  # 0=PAD, 1..32=log2 time gap buckets
+        "num_time_buckets": 33,
+        "has_temporal_context": train_split.hour_of_day is not None,
     }
     if train_split.likes_level is not None:
         max_likes = int(train_split.likes_level.max())
