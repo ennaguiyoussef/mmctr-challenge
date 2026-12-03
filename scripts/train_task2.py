@@ -3,10 +3,11 @@
 
 import argparse
 import json
+import math
 import sys
 import time
 from pathlib import Path
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 
 import numpy as np
 import torch
@@ -21,7 +22,7 @@ if str(ROOT_DIR) not in sys.path:
 from src.data import build_dataloader, load_item_embeddings, load_split_arrays
 from src.data.loader import compute_train_item_freq, infer_side_feature_cardinalities
 from src.models import build_model
-from src.utils import evaluate_predictions, save_checkpoint, seed_everything
+from src.utils import ModelEMA, evaluate_predictions, save_checkpoint, seed_everything
 
 
 def move_batch_to_device(
@@ -39,6 +40,8 @@ def train_one_epoch(
     device: torch.device,
     use_amp: bool,
     grad_clip_norm: float,
+    step_scheduler: Optional[torch.optim.lr_scheduler.LRScheduler] = None,
+    ema: Optional[ModelEMA] = None,
     half_epoch_callback=None,
 ) -> float:
     model.train()
@@ -61,6 +64,11 @@ def train_one_epoch(
             torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip_norm)
         scaler.step(optimizer)
         scaler.update()
+
+        if step_scheduler is not None:
+            step_scheduler.step()
+        if ema is not None:
+            ema.update(model)
 
         bs = labels.size(0)
         total_loss += float(loss.item()) * bs
@@ -208,30 +216,60 @@ def main() -> None:
     trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(f"Model: {cfg['model']['name']} | Trainable params: {trainable_params:,}")
 
-    # Apply weight decay only to >=2D parameters (weights & embeddings), not biases/LayerNorm
-    decay_params = []
+    # Differential weight decay: optional higher WD on sparse id_embedding, 0 on norms/biases
+    base_wd = float(train_cfg.get("weight_decay", 1e-4))
+    id_wd = float(train_cfg.get("id_weight_decay", base_wd))
+    id_decay_params = []
+    dense_decay_params = []
     no_decay_params = []
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
         if p.ndim < 2 or "norm" in name.lower() or "bias" in name.lower():
             no_decay_params.append(p)
+        elif "id_embedding" in name:
+            id_decay_params.append(p)
         else:
-            decay_params.append(p)
+            dense_decay_params.append(p)
 
-    optimizer = torch.optim.AdamW(
-        [
-            {"params": decay_params, "weight_decay": float(train_cfg.get("weight_decay", 1e-4))},
-            {"params": no_decay_params, "weight_decay": 0.0},
-        ],
-        lr=float(train_cfg["lr"]),
-    )
+    param_groups = [
+        {"params": dense_decay_params, "weight_decay": base_wd},
+        {"params": no_decay_params, "weight_decay": 0.0},
+    ]
+    if id_decay_params:
+        param_groups.append({"params": id_decay_params, "weight_decay": id_wd})
+
+    base_lr = float(train_cfg["lr"])
+    min_lr = float(train_cfg.get("min_lr", 1e-5))
+    optimizer = torch.optim.AdamW(param_groups, lr=base_lr)
+
     epochs = int(train_cfg["epochs"])
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-        optimizer,
-        T_max=epochs,
-        eta_min=float(train_cfg.get("min_lr", 1e-5)),
-    )
+    use_step_sched = bool(train_cfg.get("step_scheduler", False))
+    if use_step_sched:
+        total_steps = epochs * len(train_loader)
+        warmup_steps = max(1, int(total_steps * float(train_cfg.get("warmup_ratio", 0.08))))
+        min_ratio = min_lr / max(base_lr, 1e-12)
+
+        def _lr_lambda(cur_step: int) -> float:
+            if cur_step < warmup_steps:
+                return float(cur_step + 1) / float(warmup_steps)
+            progress = float(cur_step - warmup_steps) / float(max(1, total_steps - warmup_steps))
+            cosine = 0.5 * (1.0 + math.cos(math.pi * min(progress, 1.0)))
+            return min_ratio + (1.0 - min_ratio) * cosine
+
+        scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=_lr_lambda)
+    else:
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer,
+            T_max=epochs,
+            eta_min=min_lr,
+        )
+
+    use_ema = bool(train_cfg.get("use_ema", False))
+    ema = ModelEMA(model, decay=float(train_cfg.get("ema_decay", 0.9985))) if use_ema else None
+    if use_ema:
+        print(f"EMA enabled (decay={ema.decay}) | Step-wise warmup+cosine={use_step_sched}")
+
     criterion = nn.BCEWithLogitsLoss()
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
 
@@ -243,8 +281,32 @@ def main() -> None:
     no_improve = 0
     history = []
 
-    def _maybe_save_best(val_auc: float, epoch_tag: float) -> bool:
+    def _eval_and_maybe_save(epoch_tag: float) -> Tuple[Dict[str, float], bool]:
         nonlocal best_auc
+        if ema is not None:
+            with ema.apply_to(model):
+                metrics, _ = evaluate(model, valid_loader, device, use_amp)
+                val_auc = metrics["auc"]
+                saved = False
+                if val_auc > best_auc:
+                    best_auc = val_auc
+                    ckpt_path = save_checkpoint(
+                        output_dir / "best_model.pt",
+                        model=model,
+                        optimizer=optimizer,
+                        scheduler=scheduler,
+                        epoch=epoch_tag,
+                        best_auc=best_auc,
+                        config=cfg,
+                        metadata=metadata,
+                    )
+                    print(f"  -> New best EMA AUC ({best_auc:.6f}) saved to {ckpt_path}")
+                    saved = True
+                return metrics, saved
+
+        metrics, _ = evaluate(model, valid_loader, device, use_amp)
+        val_auc = metrics["auc"]
+        saved = False
         if val_auc > best_auc:
             best_auc = val_auc
             ckpt_path = save_checkpoint(
@@ -258,8 +320,8 @@ def main() -> None:
                 metadata=metadata,
             )
             print(f"  -> New best AUC ({best_auc:.6f}) saved to {ckpt_path}")
-            return True
-        return False
+            saved = True
+        return metrics, saved
 
     for epoch in range(1, epochs + 1):
         t0 = time.time()
@@ -267,14 +329,12 @@ def main() -> None:
 
         def _half_cb() -> None:
             nonlocal improved_this_epoch
-            mid_metrics, _ = evaluate(model, valid_loader, device, use_amp)
-            mid_auc = mid_metrics["auc"]
-            mid_ll = mid_metrics["logloss"]
+            mid_metrics, saved = _eval_and_maybe_save(epoch - 0.5)
             print(
                 f"  [Mid-Epoch {epoch - 0.5:.1f}/{epochs:02d}] "
-                f"valid_auc={mid_auc:.6f} | valid_logloss={mid_ll:.5f}"
+                f"valid_auc={mid_metrics['auc']:.6f} | valid_logloss={mid_metrics['logloss']:.5f}"
             )
-            if _maybe_save_best(mid_auc, epoch - 0.5):
+            if saved:
                 improved_this_epoch = True
 
         train_loss = train_one_epoch(
@@ -286,10 +346,13 @@ def main() -> None:
             device,
             use_amp,
             grad_clip,
+            step_scheduler=scheduler if use_step_sched else None,
+            ema=ema,
             half_epoch_callback=_half_cb if eval_half else None,
         )
-        valid_metrics, _ = evaluate(model, valid_loader, device, use_amp)
-        scheduler.step()
+        valid_metrics, saved_end = _eval_and_maybe_save(float(epoch))
+        if not use_step_sched:
+            scheduler.step()
         elapsed = time.time() - t0
 
         lr_now = optimizer.param_groups[0]["lr"]
@@ -311,7 +374,7 @@ def main() -> None:
             f"valid_logloss={val_ll:.5f} | lr={lr_now:.2e} | {elapsed:.1f}s"
         )
 
-        if _maybe_save_best(val_auc, float(epoch)) or improved_this_epoch:
+        if saved_end or improved_this_epoch:
             no_improve = 0
         else:
             no_improve += 1

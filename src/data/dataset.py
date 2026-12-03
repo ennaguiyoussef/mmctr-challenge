@@ -82,6 +82,8 @@ class FastBatchDataLoader:
             }
             if s.time_buckets is not None:
                 batch["time_buckets"] = self._to_tensor(s.time_buckets[sl], torch.long)
+            if s.inter_gap_buckets is not None:
+                batch["inter_gap_buckets"] = self._to_tensor(s.inter_gap_buckets[sl], torch.long)
             if s.hour_of_day is not None:
                 batch["hour_of_day"] = self._to_tensor(s.hour_of_day[sl], torch.long)
             if s.day_of_week is not None:

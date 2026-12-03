@@ -1,8 +1,9 @@
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from src.models.din import TargetAttention
 from src.models.transformer_din_dcn import (
@@ -12,8 +13,43 @@ from src.models.transformer_din_dcn import (
 )
 
 
+def _rich_cosine_sim(
+    query: torch.Tensor,
+    keys: torch.Tensor,
+    mask: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Return (per_pos_sim (B, L), stats [max, mean, last, recent5_mean, top3_mean] (B, 5))."""
+    q = F.normalize(query.float(), p=2, dim=-1, eps=1e-6)
+    k = F.normalize(keys.float(), p=2, dim=-1, eps=1e-6)
+    sim = torch.bmm(k, q.unsqueeze(-1)).squeeze(-1)  # (B, L)
+
+    mask_f = mask.float()
+    seq_len = mask_f.sum(dim=1).clamp(min=1.0)
+    mean_sim = (sim * mask_f).sum(dim=1) / seq_len
+
+    has_any = mask.any(dim=1)
+    masked_sim = sim.masked_fill(~mask, -1e4)
+    max_sim = torch.where(has_any, masked_sim.max(dim=1).values, torch.zeros_like(mean_sim))
+
+    last_sim = sim[:, -1] * mask_f[:, -1]
+
+    # Recent-5 masked mean
+    r5_mask = mask_f[:, -5:]
+    r5_mean = (sim[:, -5:] * r5_mask).sum(dim=1) / r5_mask.sum(dim=1).clamp(min=1.0)
+
+    # Top-3 masked mean
+    k_top = min(3, sim.size(1))
+    top_vals = torch.topk(masked_sim, k=k_top, dim=1).values
+    top_valid = (top_vals > -1e3).float()
+    top3_mean = (top_vals.clamp(min=-1.0) * top_valid).sum(dim=1) / top_valid.sum(dim=1).clamp(min=1.0)
+
+    per_pos = (sim * mask_f).to(query.dtype)
+    stats = torch.stack([max_sim, mean_sim, last_sim, r5_mean, top3_mean], dim=-1).to(query.dtype)
+    return per_pos, stats
+
+
 class BSTTransformerDINDCN(nn.Module):
-    """Phase 5 Single-NN CTR model: Target-Aware BST Transformer + Dual-Space DIN + DCN-v2."""
+    """Single-NN CTR model: Target-Aware BST Transformer + Dual-Space DIN + DCN-v2 (v3 & v4)."""
 
     def __init__(
         self,
@@ -46,10 +82,12 @@ class BSTTransformerDINDCN(nn.Module):
         has_time_buckets: bool = True,
         num_time_buckets: int = 33,
         has_temporal_context: bool = True,
+        use_v4_enhancements: bool = False,
     ) -> None:
         super().__init__()
         mlp_hidden_dims = mlp_hidden_dims or [512, 256, 128]
         self.max_seq_len = max_seq_len
+        self.use_v4_enhancements = bool(use_v4_enhancements)
 
         emb_tensor = torch.as_tensor(pretrained_item_emb, dtype=torch.float32)
         num_items_plus_pad, raw_dim = emb_tensor.shape
@@ -113,7 +151,6 @@ class BSTTransformerDINDCN(nn.Module):
         else:
             pop_dim = 0
 
-        # Persistent train-frequency buffer (366 KB; automatically restored from checkpoint at inference)
         freq_init = (
             torch.as_tensor(item_freq_table, dtype=torch.float32)
             if item_freq_table is not None
@@ -121,25 +158,35 @@ class BSTTransformerDINDCN(nn.Module):
         )
         self.register_buffer("item_freq_table", freq_init, persistent=True)
 
-        fused_in = proj_dim + id_emb_dim + tag_emb_dim + pop_dim + 1  # +1 for item_freq
+        fused_in = proj_dim + id_emb_dim + tag_emb_dim + pop_dim + 1
         self.item_fuse = nn.Sequential(
             nn.Linear(fused_in, d_model),
             nn.LayerNorm(d_model),
             nn.GELU(),
         )
 
-        # 3. Sequence Position, Segment (history=0, target=1), and Time-Gap Embeddings
+        # 3. Sequence Position, Segment, Time-Gap, and (v4) Inter-Event Session Gap + Sim Injection
         self.pos_embedding = nn.Embedding(max_seq_len, d_model)
         self.seg_embedding = nn.Embedding(2, d_model)
         self.has_time_buckets = has_time_buckets
         if has_time_buckets:
             self.time_embedding = nn.Embedding(num_time_buckets, d_model, padding_idx=0)
             self.last_gap_embedding = nn.Embedding(num_time_buckets, side_emb_dim, padding_idx=0)
+            self.inter_gap_embedding = (
+                nn.Embedding(num_time_buckets, d_model, padding_idx=0)
+                if self.use_v4_enhancements
+                else None
+            )
         else:
             self.time_embedding = None
             self.last_gap_embedding = None
+            self.inter_gap_embedding = None
 
-        # 4. Target-Aware BST Transformer (input is [hist_seq, target_item] of length L + 1)
+        self.sim_inject_proj = (
+            nn.Linear(2, d_model) if self.use_v4_enhancements else None
+        )
+
+        # 4. Target-Aware BST Transformer
         enc_layer = nn.TransformerEncoderLayer(
             d_model=d_model,
             nhead=transformer_heads,
@@ -156,10 +203,21 @@ class BSTTransformerDINDCN(nn.Module):
         )
         self.trans_norm = nn.LayerNorm(d_model)
 
-        # 5. Multi-Space Target Attention
+        # 5. Multi-Space Target Attention + (v4) Multi-Head Cross-Attention
         self.att_trans = TargetAttention(embed_dim=d_model, hidden_dims=[64, 32], dropout=dropout * 0.5)
         self.att_mm = ScaledDotTargetAttention(embed_dim=proj_dim, dropout=dropout * 0.5)
         self.att_id = ScaledDotTargetAttention(embed_dim=id_emb_dim, dropout=dropout * 0.5)
+        if self.use_v4_enhancements:
+            self.mh_cross_attn = nn.MultiheadAttention(
+                embed_dim=d_model,
+                num_heads=transformer_heads,
+                dropout=dropout * 0.5,
+                batch_first=True,
+            )
+            self.mh_cross_norm = nn.LayerNorm(d_model)
+        else:
+            self.mh_cross_attn = None
+            self.mh_cross_norm = None
 
         # 6. Side & Temporal Context Embeddings
         side_total_dim = 0
@@ -172,7 +230,7 @@ class BSTTransformerDINDCN(nn.Module):
             self.views_emb = nn.Embedding(views_cardinality, side_emb_dim)
             side_total_dim += side_emb_dim
         if has_time_buckets:
-            side_total_dim += side_emb_dim  # last_gap_embedding
+            side_total_dim += side_emb_dim
 
         self.has_temporal_context = has_temporal_context
         if has_temporal_context:
@@ -183,19 +241,20 @@ class BSTTransformerDINDCN(nn.Module):
             self.hour_emb = None
             self.dow_emb = None
 
-        # Scalar engineered features:
-        # mm_sim(3) + id_sim(3) + tag_overlap(4 if use_tags else 0) + repeat(2) + freq(2) + seq_len(1) + span(1)
-        scalar_dim = 3 + 3 + (4 if self.use_tags else 0) + 2 + 2 + 1 + (1 if has_time_buckets else 0)
-
-        # x0 layout:
-        # [target_tok, bst_tgt_out, att_trans, last_out, mean_out, bst_tgt_out*att_trans, bst_tgt_out-att_trans] -> 7 * d_model
-        # [target_mm, att_mm, target_mm*att_mm] -> 3 * proj_dim
-        # [target_id, att_id, target_id*att_id] -> 3 * id_emb_dim
-        # + scalar_dim + side_total_dim
-        x0_dim = 7 * d_model + 3 * proj_dim + 3 * id_emb_dim + scalar_dim + side_total_dim
+        sim_dim_each = 5 if self.use_v4_enhancements else 3
+        scalar_dim = (
+            2 * sim_dim_each
+            + (4 if self.use_tags else 0)
+            + 2
+            + 2
+            + 1
+            + (1 if has_time_buckets else 0)
+        )
+        d_model_blocks = 9 if self.use_v4_enhancements else 7
+        x0_dim = d_model_blocks * d_model + 3 * proj_dim + 3 * id_emb_dim + scalar_dim + side_total_dim
         self.x0_norm = nn.LayerNorm(x0_dim)
 
-        # 7. Parallel 4-Layer Low-Rank DCN-v2 + Deep MLP
+        # 7. Parallel Low-Rank DCN-v2 + Deep MLP
         self.cross_net = LowRankCrossNetworkV2(
             in_dim=x0_dim,
             num_layers=dcn_cross_layers,
@@ -238,9 +297,9 @@ class BSTTransformerDINDCN(nn.Module):
         return mm, id_v, fused, freq_v.squeeze(-1)
 
     def forward(self, batch: Dict[str, torch.Tensor]) -> torch.Tensor:
-        target_ids = batch["target_item"]  # (B,)
-        seq_ids = batch["item_seq"]  # (B, L)
-        seq_mask = batch["seq_mask"]  # (B, L) bool
+        target_ids = batch["target_item"]
+        seq_ids = batch["item_seq"]
+        seq_mask = batch["seq_mask"]
         bsz, seq_len = seq_ids.shape
         device = seq_ids.device
 
@@ -250,16 +309,26 @@ class BSTTransformerDINDCN(nn.Module):
         mask_f = seq_mask.unsqueeze(-1).to(seq_tok.dtype)
         seq_len_f = seq_mask.float().sum(dim=1).clamp(min=1.0)
 
+        # Compute cosine similarities upfront (injected into history tokens in v4)
+        if self.use_v4_enhancements:
+            mm_per_pos, mm_sim_stats = _rich_cosine_sim(target_mm, seq_mm, seq_mask)
+            id_per_pos, id_sim_stats = _rich_cosine_sim(target_id, seq_id, seq_mask)
+        else:
+            mm_per_pos = None
+            id_per_pos = None
+            mm_sim_stats = _cosine_sim_stats(target_mm, seq_mm, seq_mask)
+            id_sim_stats = _cosine_sim_stats(target_id, seq_id, seq_mask)
+
         # On-the-fly Target-vs-History Tag Overlap
         tag_ov_stats = None
         per_pos_ov = None
         if self.use_tags:
-            t_tags = self.item_tags_table[target_ids]  # (B, T)
-            s_tags = self.item_tags_table[seq_ids]  # (B, L, T)
+            t_tags = self.item_tags_table[target_ids]
+            s_tags = self.item_tags_table[seq_ids]
             matches = (s_tags.unsqueeze(-1) == t_tags.unsqueeze(1).unsqueeze(2)) & (
                 s_tags.unsqueeze(-1) > 0
             )
-            per_pos_ov = matches.any(dim=-1).sum(dim=-1).clamp(0, 5) * seq_mask.long()  # (B, L)
+            per_pos_ov = matches.any(dim=-1).sum(dim=-1).clamp(0, 5) * seq_mask.long()
             ov_f = per_pos_ov.float()
             max_ov = ov_f.max(dim=1).values / 5.0
             mean_ov = ov_f.sum(dim=1) / seq_len_f / 5.0
@@ -272,14 +341,18 @@ class BSTTransformerDINDCN(nn.Module):
         hist_in = seq_tok + self.pos_embedding(positions) + self.seg_embedding.weight[0]
         if self.time_embedding is not None and "time_buckets" in batch:
             hist_in = hist_in + self.time_embedding(batch["time_buckets"])
+        if self.inter_gap_embedding is not None and "inter_gap_buckets" in batch:
+            hist_in = hist_in + self.inter_gap_embedding(batch["inter_gap_buckets"])
         if self.tag_overlap_emb is not None and per_pos_ov is not None:
             hist_in = hist_in + self.tag_overlap_emb(per_pos_ov)
+        if self.sim_inject_proj is not None and mm_per_pos is not None and id_per_pos is not None:
+            sim_pair = torch.stack([mm_per_pos, id_per_pos], dim=-1)  # (B, L, 2)
+            hist_in = hist_in + self.sim_inject_proj(sim_pair)
         hist_in = hist_in * mask_f
 
-        tgt_in = (target_tok + self.seg_embedding.weight[1]).unsqueeze(1)  # (B, 1, D)
-        bst_in = torch.cat([hist_in, tgt_in], dim=1)  # (B, L + 1, D)
+        tgt_in = (target_tok + self.seg_embedding.weight[1]).unsqueeze(1)
+        bst_in = torch.cat([hist_in, tgt_in], dim=1)
 
-        # Target token at index L is always unmasked -> zero chance of all-padding NaN
         tgt_unmask = torch.zeros((bsz, 1), dtype=torch.bool, device=device)
         bst_pad_mask = torch.cat([~seq_mask, tgt_unmask], dim=1)
 
@@ -292,17 +365,17 @@ class BSTTransformerDINDCN(nn.Module):
         last_out = hist_out[:, -1, :] * mask_f[:, -1, :]
         mean_out = hist_out.sum(dim=1) / seq_len_f.unsqueeze(-1).to(hist_out.dtype)
 
-        # Direct Dual-Space Target Attention + Cosine Similarity Statistics
+        # Direct Dual-Space Target Attention
         att_mm_out = self.att_mm(target_mm, seq_mm, seq_mask)
         att_id_out = self.att_id(target_id, seq_id, seq_mask)
-        mm_sim_stats = _cosine_sim_stats(target_mm, seq_mm, seq_mask)
-        id_sim_stats = _cosine_sim_stats(target_id, seq_id, seq_mask)
 
         # Repeat-watch + popularity + sequence stats
         is_rep = (seq_ids == target_ids.unsqueeze(1)) & seq_mask
         has_rep = is_rep.any(dim=1, keepdim=True).to(seq_tok.dtype)
         rep_cnt = torch.log1p(is_rep.float().sum(dim=1, keepdim=True)).to(seq_tok.dtype)
-        seq_freq_mean = ((seq_freq * seq_mask.to(seq_freq.dtype)).sum(dim=1) / seq_len_f.to(seq_freq.dtype)).unsqueeze(-1)
+        seq_freq_mean = (
+            (seq_freq * seq_mask.to(seq_freq.dtype)).sum(dim=1) / seq_len_f.to(seq_freq.dtype)
+        ).unsqueeze(-1)
         seq_len_feat = (torch.log1p(seq_mask.float().sum(dim=1, keepdim=True)) / 4.2).to(seq_tok.dtype)
 
         features: List[torch.Tensor] = [
@@ -313,20 +386,42 @@ class BSTTransformerDINDCN(nn.Module):
             mean_out,
             bst_tgt_out * att_trans_out,
             bst_tgt_out - att_trans_out,
-            target_mm,
-            att_mm_out,
-            target_mm * att_mm_out,
-            target_id,
-            att_id_out,
-            target_id * att_id_out,
-            mm_sim_stats,
-            id_sim_stats,
-            has_rep,
-            rep_cnt,
-            target_freq.unsqueeze(-1),
-            seq_freq_mean,
-            seq_len_feat,
         ]
+
+        if self.mh_cross_attn is not None and self.mh_cross_norm is not None:
+            has_any = seq_mask.any(dim=1)
+            safe_pad = ~seq_mask
+            if not bool(has_any.all()):
+                safe_pad = safe_pad.clone()
+                safe_pad[~has_any, -1] = False
+            mh_out, _ = self.mh_cross_attn(
+                query=bst_tgt_out.unsqueeze(1),
+                key=hist_out,
+                value=hist_out,
+                key_padding_mask=safe_pad,
+                need_weights=False,
+            )
+            mh_out = self.mh_cross_norm(mh_out.squeeze(1)) * has_any.unsqueeze(-1).to(bst_tgt_out.dtype)
+            features.append(mh_out)
+            features.append(bst_tgt_out * mh_out)
+
+        features.extend(
+            [
+                target_mm,
+                att_mm_out,
+                target_mm * att_mm_out,
+                target_id,
+                att_id_out,
+                target_id * att_id_out,
+                mm_sim_stats,
+                id_sim_stats,
+                has_rep,
+                rep_cnt,
+                target_freq.unsqueeze(-1),
+                seq_freq_mean,
+                seq_len_feat,
+            ]
+        )
         if tag_ov_stats is not None:
             features.append(tag_ov_stats)
         if self.has_time_buckets:

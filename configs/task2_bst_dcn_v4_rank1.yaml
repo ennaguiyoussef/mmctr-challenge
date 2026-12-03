@@ -1,0 +1,65 @@
+# Phase 6 (#1 Push): Upgraded Target-Aware BST v4 + MH-CrossAttn + Session Gaps + EMA
+experiment_name: "task2_bst_dcn_v4_rank1"
+seed: 42
+
+data:
+  train_file: "train.parquet"
+  valid_file: "valid.parquet"
+  test_file: "test_unlabeled.parquet"
+  item_info_file: "item_info.parquet"
+  item_raw_feature_file: "item_raw_feature.parquet"
+  item_emb_file: "item_info.parquet"  # Override via --emb_path with task1_emb_v2/item_emb_task1.parquet
+  columns:
+    id: "ID"
+    user_id: "user_id"
+    item_id: "item_id"
+    item_seq: "hist_seq"
+    item_seq_ts: "hist_seq_ts"
+    timestamp: "timestamp"
+    label: "label"
+    likes_level: "likes_level"
+    views_level: "views_level"
+    emb_item_id: "item_id"
+    emb_vector: "item_emb_d128"
+    item_tags: "item_tags"
+  max_seq_len: 64
+  use_side_features: true
+  use_time_features: true
+
+model:
+  name: "bst_din_dcn"
+  use_v4_enhancements: true
+  emb_dim: 128
+  freeze_item_emb: true
+  proj_dim: 128
+  id_emb_dim: 96
+  tag_emb_dim: 32
+  item_pop_emb_dim: 8
+  d_model: 192
+  side_emb_dim: 16
+  transformer_layers: 2
+  transformer_heads: 6
+  transformer_ffn_dim: 384
+  dcn_cross_layers: 4
+  dcn_rank: 128
+  mlp_hidden_dims: [768, 384, 192]
+  dropout: 0.25
+  id_dropout: 0.35
+
+training:
+  batch_size: 4096
+  eval_batch_size: 8192
+  num_workers: 0
+  epochs: 6
+  lr: 1.2e-3
+  min_lr: 1.0e-5
+  weight_decay: 2.0e-4
+  id_weight_decay: 1.0e-3
+  step_scheduler: true
+  warmup_ratio: 0.08
+  use_ema: true
+  ema_decay: 0.9985
+  grad_clip_norm: 5.0
+  use_amp: true
+  eval_half_epoch: true
+  early_stopping_patience: 2

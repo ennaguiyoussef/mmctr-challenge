@@ -92,6 +92,7 @@ def build_model(
             has_time_buckets=metadata.get("has_time_buckets", True),
             num_time_buckets=metadata.get("num_time_buckets", 33),
             has_temporal_context=metadata.get("has_temporal_context", True),
+            use_v4_enhancements=model_cfg.get("use_v4_enhancements", False),
         )
 
     raise ValueError(

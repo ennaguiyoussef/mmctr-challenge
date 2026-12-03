@@ -47,7 +47,8 @@ class SplitArrays:
 
     target_item: np.ndarray  # (M,), int32
     item_seq: np.ndarray  # (M, max_seq_len), int32 (left-padded with 0)
-    time_buckets: Optional[np.ndarray] = None  # (M, max_seq_len), uint8 (0 = PAD, 1..32 = log2 gap)
+    time_buckets: Optional[np.ndarray] = None  # (M, max_seq_len), uint8 (0 = PAD, 1..32 = log2 target-hist gap)
+    inter_gap_buckets: Optional[np.ndarray] = None  # (M, max_seq_len), uint8 (0 = PAD, 1..32 = log2 hist[i]-hist[i-1])
     hour_of_day: Optional[np.ndarray] = None  # (M,), uint8 (0..23)
     day_of_week: Optional[np.ndarray] = None  # (M,), uint8 (0..6)
     session_span: Optional[np.ndarray] = None  # (M,), float32
@@ -207,12 +208,13 @@ def _extract_and_map_sequences(
     ts_series: Optional[pl.Series] = None,
     target_ts: Optional[np.ndarray] = None,
     chunk_size: int = 500_000,
-) -> Tuple[np.ndarray, Optional[np.ndarray], Optional[np.ndarray]]:
-    """Vectorized chunked extraction of left-padded item_seq, uint8 time buckets, and session_span."""
+) -> Tuple[np.ndarray, Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray]]:
+    """Vectorized chunked extraction of left-padded item_seq, time_buckets, inter_gap_buckets, session_span."""
     n_rows = len(seq_series)
     out_seq = np.zeros((n_rows, max_seq_len), dtype=np.int32)
     use_time = ts_series is not None and target_ts is not None
     out_tb = np.zeros((n_rows, max_seq_len), dtype=np.uint8) if use_time else None
+    out_ig = np.zeros((n_rows, max_seq_len), dtype=np.uint8) if use_time else None
     out_span = np.zeros((n_rows,), dtype=np.float32) if use_time else None
 
     for start in range(0, n_rows, chunk_size):
@@ -221,7 +223,7 @@ def _extract_and_map_sequences(
         mapped = emb_store.map_ids(raw_seq)
         out_seq[start:end, :] = mapped
 
-        if use_time and out_tb is not None and out_span is not None:
+        if use_time and out_tb is not None and out_ig is not None and out_span is not None:
             raw_ts = _extract_left_padded_chunk(ts_series.slice(start, end - start), max_seq_len)
             t_cur = target_ts[start:end, None]
             delta = np.maximum(t_cur - raw_ts, 0).astype(np.float64)
@@ -230,12 +232,22 @@ def _extract_and_map_sequences(
             valid_mask = (mapped > 0) & (raw_ts > 0)
             out_tb[start:end, :] = np.where(valid_mask, buckets, 0)
 
+            # Inter-event gap: hist_seq_ts[i] - hist_seq_ts[i - 1] (detects session boundaries!)
+            prev_ts = np.zeros_like(raw_ts)
+            prev_ts[:, 1:] = raw_ts[:, :-1]
+            prev_valid = np.zeros_like(valid_mask)
+            prev_valid[:, 1:] = valid_mask[:, :-1]
+            inter_delta = np.maximum(raw_ts - prev_ts, 0).astype(np.float64)
+            ig_buckets = np.floor(np.log2(inter_delta + 1.0)).astype(np.int32) + 1
+            ig_buckets = np.clip(ig_buckets, 1, 32).astype(np.uint8)
+            out_ig[start:end, :] = np.where(valid_mask & prev_valid, ig_buckets, 0)
+
             # Session span: log1p(max_delta across valid history) / 20.0
             valid_delta = np.where(valid_mask, delta, 0.0)
             max_delta = valid_delta.max(axis=1)
             out_span[start:end] = (np.log1p(max_delta) / 20.0).astype(np.float32)
 
-    return out_seq, out_tb, out_span
+    return out_seq, out_tb, out_ig, out_span
 
 
 def load_split_arrays(
@@ -291,7 +303,7 @@ def load_split_arrays(
     target_ts = df[ts_col].fill_null(0).to_numpy().astype(np.int64, copy=False) if has_time else None
     ts_series = df[seq_ts_col] if has_time else None
 
-    item_seq, time_buckets, session_span = _extract_and_map_sequences(
+    item_seq, time_buckets, inter_gap_buckets, session_span = _extract_and_map_sequences(
         df[seq_col],
         emb_store=emb_store,
         max_seq_len=max_seq_len,
@@ -330,6 +342,7 @@ def load_split_arrays(
         target_item=target_item,
         item_seq=item_seq,
         time_buckets=time_buckets,
+        inter_gap_buckets=inter_gap_buckets,
         hour_of_day=hour_of_day,
         day_of_week=day_of_week,
         session_span=session_span,
