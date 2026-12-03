@@ -39,12 +39,14 @@ def train_one_epoch(
     device: torch.device,
     use_amp: bool,
     grad_clip_norm: float,
+    half_epoch_callback=None,
 ) -> float:
     model.train()
     total_loss = 0.0
     total_samples = 0
+    mid_step = len(loader) // 2
 
-    for batch in tqdm(loader, desc="Train", leave=False):
+    for step, batch in enumerate(tqdm(loader, desc="Train", leave=False), start=1):
         batch = move_batch_to_device(batch, device)
         labels = batch["label"]
 
@@ -63,6 +65,10 @@ def train_one_epoch(
         bs = labels.size(0)
         total_loss += float(loss.item()) * bs
         total_samples += bs
+
+        if half_epoch_callback is not None and step == mid_step:
+            half_epoch_callback()
+            model.train()
 
     return total_loss / max(total_samples, 1)
 
@@ -222,15 +228,56 @@ def main() -> None:
 
     patience = int(train_cfg.get("early_stopping_patience", 3))
     grad_clip = float(train_cfg.get("grad_clip_norm", 5.0))
+    eval_half = bool(train_cfg.get("eval_half_epoch", False))
 
     best_auc = 0.0
     no_improve = 0
     history = []
 
+    def _maybe_save_best(val_auc: float, epoch_tag: float) -> bool:
+        nonlocal best_auc
+        if val_auc > best_auc:
+            best_auc = val_auc
+            ckpt_path = save_checkpoint(
+                output_dir / "best_model.pt",
+                model=model,
+                optimizer=optimizer,
+                scheduler=scheduler,
+                epoch=epoch_tag,
+                best_auc=best_auc,
+                config=cfg,
+                metadata=metadata,
+            )
+            print(f"  -> New best AUC ({best_auc:.6f}) saved to {ckpt_path}")
+            return True
+        return False
+
     for epoch in range(1, epochs + 1):
         t0 = time.time()
+        improved_this_epoch = False
+
+        def _half_cb() -> None:
+            nonlocal improved_this_epoch
+            mid_metrics, _ = evaluate(model, valid_loader, device, use_amp)
+            mid_auc = mid_metrics["auc"]
+            mid_ll = mid_metrics["logloss"]
+            print(
+                f"  [Mid-Epoch {epoch - 0.5:.1f}/{epochs:02d}] "
+                f"valid_auc={mid_auc:.6f} | valid_logloss={mid_ll:.5f}"
+            )
+            if _maybe_save_best(mid_auc, epoch - 0.5):
+                improved_this_epoch = True
+
         train_loss = train_one_epoch(
-            model, train_loader, optimizer, criterion, scaler, device, use_amp, grad_clip
+            model,
+            train_loader,
+            optimizer,
+            criterion,
+            scaler,
+            device,
+            use_amp,
+            grad_clip,
+            half_epoch_callback=_half_cb if eval_half else None,
         )
         valid_metrics, _ = evaluate(model, valid_loader, device, use_amp)
         scheduler.step()
@@ -255,20 +302,8 @@ def main() -> None:
             f"valid_logloss={val_ll:.5f} | lr={lr_now:.2e} | {elapsed:.1f}s"
         )
 
-        if val_auc > best_auc:
-            best_auc = val_auc
+        if _maybe_save_best(val_auc, float(epoch)) or improved_this_epoch:
             no_improve = 0
-            ckpt_path = save_checkpoint(
-                output_dir / "best_model.pt",
-                model=model,
-                optimizer=optimizer,
-                scheduler=scheduler,
-                epoch=epoch,
-                best_auc=best_auc,
-                config=cfg,
-                metadata=metadata,
-            )
-            print(f"  -> New best AUC ({best_auc:.6f}) saved to {ckpt_path}")
         else:
             no_improve += 1
             if no_improve >= patience:

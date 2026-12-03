@@ -1,0 +1,58 @@
+# Phase 4b: Tuned Task 2 Transformer + DIN + DCN-v2 paired with Task 1 Aligned 128-d Embeddings
+experiment_name: "task2_transformer_dcn_v2_aligned"
+seed: 42
+
+data:
+  train_file: "train.parquet"
+  valid_file: "valid.parquet"
+  test_file: "test_unlabeled.parquet"
+  item_info_file: "item_info.parquet"
+  item_emb_file: "item_info.parquet"  # Override via --emb_path with item_emb_task1.parquet
+  columns:
+    id: "ID"
+    user_id: "user_id"
+    item_id: "item_id"
+    item_seq: "hist_seq"
+    item_seq_ts: "hist_seq_ts"
+    timestamp: "timestamp"
+    label: "label"
+    likes_level: "likes_level"
+    views_level: "views_level"
+    emb_item_id: "item_id"
+    emb_vector: "item_emb_d128"
+    item_tags: "item_tags"
+  max_seq_len: 48
+  use_side_features: true
+  use_time_features: true
+
+model:
+  name: "transformer_din_dcn"
+  emb_dim: 128
+  freeze_item_emb: true
+  proj_dim: 128
+  id_emb_dim: 64
+  tag_emb_dim: 16
+  d_model: 128
+  side_emb_dim: 16
+  transformer_layers: 1
+  transformer_heads: 4
+  transformer_ffn_dim: 256
+  dcn_cross_layers: 3
+  dcn_rank: 64
+  mlp_hidden_dims: [512, 256, 128]
+  dropout: 0.25
+  id_dropout: 0.30
+
+training:
+  batch_size: 4096
+  eval_batch_size: 8192
+  num_workers: 0
+  epochs: 7
+  lr: 1.2e-3
+  weight_decay: 5.0e-4
+  grad_clip_norm: 5.0
+  use_amp: true
+  eval_half_epoch: true
+  early_stopping_patience: 2
+  scheduler: "cosine"
+  min_lr: 1.0e-5
